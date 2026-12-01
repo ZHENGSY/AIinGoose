@@ -100,7 +100,7 @@ fn main() {
     let load_s: f64 = t1 - t0;
     append_num(lb, load_s / 1000000000.0, 2);
     print("load     ", lb[..], " s");
-    print("weights  f32 after dequantisation, matvec in C (-O3 -ffast-math), 1 thread");
+    print("weights  f32 after dequantisation, matvec/attention in C (-O3), GCD threads");
 
     // A long, ordinary English prompt, tokenised once and sliced.
     var text: u8[>..] = [];

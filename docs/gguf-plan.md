@@ -1,0 +1,199 @@
+# GGUF: from a correct engine to a fast one
+
+The checkpoint path is correct — tokenisation matches llama.cpp id for id and
+the last-position logits agree to cosine 0.99946 with the same top-1 — and,
+after the threading pass, it decodes at 32.8 tok/s on a short context. It still
+holds 2.5 GB of f32 weights, has no batched prefill and no GPU path. This note
+compares the reference engines, names the gaps, and sets the order in which to
+close them. Each phase states what changes, what it buys, and how it is
+accepted.
+
+## What the reference engines do
+
+**llama.cpp / ggml (CPU, Metal).** The reference point in every dimension:
+weights stay quantised in memory and are consumed by integer SIMD dot products
+against Q8-quantised activations (NEON, AVX2, AVX-512), GEMV is split across a
+thread pool, prompt tokens are processed in batches so the projections become
+cache-friendly GEMMs, the file is memory-mapped instead of copied, and a Metal
+backend runs the same graph on the GPU. On Apple silicon this is the engine to
+beat.
+
+**Quintrit.** A pure-C ternary (1.58-bit) engine. The lesson is not the format
+but the framing: on CPU, decode is bound by weight bytes moved per token, so
+shrinking the weights is the highest-leverage optimisation.
+
+**Colibri.** Pure C, built for giant MoE models on one GPU: hot experts in
+VRAM, warm ones in RAM, cold ones streamed from NVMe, all behind one scheduler.
+The lesson is to treat memory tiers as part of the engine rather than assume
+the whole model fits.
+
+**DwarfStar (ds4).** Pure C, tuned for one model family, with CUDA and Metal
+backends and a CLI/HTTP/agent stack. The lesson is end-to-end ownership: no
+Python in the hot path, and a native server instead of a wrapper.
+
+## Where this engine stands
+
+| property | this engine | llama.cpp |
+|---|---|---|
+| weights in memory | f32, 4 B/param (2.5 GB for 0.5B) | quantised, ~0.56 B/param (470 MB) |
+| dot product | f32 matvec, 4 accumulators | int8×int4/int8 SIMD |
+| threads | GCD over projections above 1 M MACs | thread pool over rows |
+| prompt processing | one token at a time | batched prefill |
+| file | read into RAM, dequantised at load | `mmap` |
+| KV cache | f32 | f16 / quantised options |
+| GPU | none | Metal backend |
+| architectures | Qwen2 | most GGUF families |
+
+Measured baseline before P0 (M3 Pro, 2048-token window, Qwen2.5-0.5B Q4_K_M):
+load 0.9 s, 21.4 tok/s decode at short context, 18.9 tok/s at 1 K context,
+TTFT about 50 ms per prompt token. llama.cpp with Metal on the same machine
+reports about 180 tok/s generation for the same file.
+
+## Progress
+
+| phase | state | result |
+|---|---|---|
+| P0 threads | **done** | 21.4 → 32.8 tok/s short context; prefill 17.9 → 28.5 tok/s; logits bit-identical |
+| P1 quantised weights | **in progress** | target ~470 MB resident, ≥ 2× decode |
+| P2 batched prefill | planned | target TTFT under 5 s for 1 K tokens |
+| P3 mmap | planned | target load under 50 ms |
+| P4 KV f16 | planned | target half the cache |
+| P5 coverage | planned | Q4_0 / Q5_K / Q2_K, Llama, Gemma |
+| P6 Metal | planned | GPU matvec / attention |
+| P7 serving | planned | streaming, HTTP, continuous batching |
+
+The acceptance test for every phase is unchanged: the last-position logits
+against llama.cpp on the 13-token chat prompt, plus the 11 checks in
+`tests/gguf_test.goose` and the full `tests/run.sh`.
+
+## Phases
+
+### P0 — threads (done)
+
+Split each projection's rows and each attention dot/accumulation across the
+CPU's cores. On Apple, `dispatch_apply` over the global concurrent queue; on
+other platforms the same loops stay serial. No maths changes, so the output
+must be bit-identical.
+
+*Buys:* roughly the core count until memory bandwidth saturates; decode should
+land well above 60 tok/s. *Accept:* greedy output and logits unchanged; the
+benchmark table is refreshed.
+
+**Result.** Decode went from 21.4 to 32.8 tok/s at short context (18.9 → 18.2
+at 1 K, the attention loop now dominating), and prefill from 17.9 to 28.5 tok/s.
+Logits are bit-identical to the serial version. Three things were learned:
+
+- `DISPATCH_APPLY_AUTO` inherits the caller's QoS and measured 2.5× slower
+  than an explicit `DISPATCH_QUEUE_CONCURRENT` with `QOS_CLASS_USER_INITIATED`.
+- One block per row is too fine: block-call overhead cancelled the gain.
+  Chunk rows into at most 64 ranges.
+- Dispatching a 0.8 M-MAC projection costs more than it saves. Only split
+  above ~1 M MACs; short-context attention stays serial.
+
+The rest of the headroom is memory traffic, which is P1's job.
+
+### P1 — keep the weights quantised (in progress)
+
+Stop expanding every tensor into f32. Keep the GGUF bytes as the weight store
+and add fused kernels: quantise the activation vector once per projection to
+Q8, then dot it against Q4_K / Q6_K / Q8_0 / Q5_0 rows with integer arithmetic
+and per-block scales (the ggml layout). This is the biggest single win and the
+biggest piece of work.
+
+**Design.**
+
+- *Weight store.* The file bytes become the weights. The tensor table already
+  holds each tensor's type, shape and data offset; `g_w`, the 2.5 GB f32 copy
+  and the dequantise-at-load pass all disappear. Norm weights and biases are
+  F32 and are read in place; nothing else is expanded.
+- *ABI.* A weight becomes a tensor index, not an f32 element offset.
+  `aig_gguf_linear(h, bh, x, dst)` resolves the type and dimensions from the
+  table; `aig_gguf_copy` serves F32 vectors; `aig_gguf_embed` dequantises one
+  row of the tied embedding on demand. The Goose forward pass is unchanged
+  except for carrying indices.
+- *Activations.* Quantise `x` once per projection to Q8_0: for each 32-element
+  block, `d = max|x| / 127`, `qx = round(x / d)`, plus the block's `Σ qx`.
+  Q5_0/Q8_0 rows use these blocks directly; Q4_K/Q6_K rows use the same
+  32-element blocks as sub-blocks of their 256-element super-block, which is
+  slightly more accurate than llama.cpp's per-256 Q8_K scales.
+- *Kernels.* One row dot per type, integer accumulation and then a per-block
+  scale, with the type switch outside the row loop so the row loop stays
+  dispatch-friendly:
+  - Q4_K (144 B / 256): f16 `d` and `dmin`, 6-bit packed scales and mins,
+    4-bit nibbles; `y += dx · (d · sc · Σ q·qx − dmin · m · Σ qx)`.
+  - Q6_K (210 B / 256): 4-bit lows plus 2-bit highs, 16 int8 scales, f16 `d`;
+    `y += dx · d · sc · Σ q·qx`, `q ∈ [−32, 31]`.
+  - Q5_0 (22 B / 32): f16 `d`, 5-bit signed values; `y += dx · d · Σ q·qx`.
+  - Q8_0 (34 B / 32): f16 `d`, int8 values; `y += dx · d · Σ q·qx`.
+- *Threading.* The P0 chunked `dispatch_apply` stays; only the row body
+  changes, so the parallel shape and the work threshold carry over.
+
+*Buys:* 5× less memory traffic per token and a 5× smaller process (about
+470 MB plus the KV cache); decode should roughly double again on top of P0,
+and 1.5B–3B files become practical. *Accept:* the same 11 checks; logits against
+llama.cpp within cosine 0.999 with the same top-1 (activation quantisation adds
+a little error on top of the f32 engine's 0.99946); memory under 1 GB for the
+0.5B file; the benchmark table refreshed.
+
+### P2 — batched prefill
+
+Process prompt tokens in chunks of 32–128: one GEMM per projection instead of
+one GEMV per token, causal masking inside the chunk, and K/V written per chunk.
+Keep the single-token path for decode.
+
+*Buys:* an order of magnitude on TTFT; the 1 K prompt should drop from ~51 s to
+a few seconds. *Accept:* the same last-position logits as the token-at-a-time
+path (bit-close, cosine ≥ 0.9999).
+
+### P3 — map instead of copy
+
+`mmap` the GGUF read-only, validate the header in place, and point the tensor
+table at the mapping (after P1, the bytes are the weights). Drop the fopen /
+fread buffer and the dequantise pass.
+
+*Buys:* load time near zero and a smaller resident set; pages are shared
+between processes. *Accept:* load under 50 ms; the same output.
+
+### P4 — KV cache in f16, then quantised
+
+Store K/V as f16 (or Q8) with f32 accumulation in attention. Half the cache
+bytes, or a quarter.
+
+*Buys:* long contexts become affordable — 32 K tokens go from 805 MB to 200 MB
+(f16) — and attention's memory traffic drops. *Accept:* logits within cosine
+0.9995 of the f32 cache; a 4 K-token prompt still produces coherent text.
+
+### P5 — coverage
+
+Add Q4_0 / Q4_1 / Q5_K / Q2_K / Q3_K dequantisation, then the Llama and Gemma
+forwards (different norms, RoPE conventions, head layouts, and no Q/K/V biases
+for Llama). Read the chat template from `tokenizer.chat_template` so the CLI
+stops hard-coding Qwen's.
+
+*Buys:* most GGUF files on Hugging Face load. *Accept:* a tiny model per family
+matches llama.cpp's greedy output.
+
+### P6 — GPU
+
+A Metal backend for the three hot kernels (matvec/GEMV, attention, RMSNorm) via
+a small Objective-C++ shim behind the existing C ABI. The graph stays in Goose;
+only the kernels move. This is the only way to approach llama.cpp's Metal
+numbers, and it is a separate track: it needs its own buffers, command queue
+and a fallback to the CPU path.
+
+*Buys:* several× decode on Apple silicon. *Accept:* same logits as CPU within
+f16 tolerance; CPU fallback still passes the suite.
+
+### P7 — serving
+
+Stream tokens as they are produced, add an OpenAI-compatible HTTP endpoint with
+continuous batching, and let the TUI use the GGUF model. Straightforward once
+P2 exists; not on the correctness-critical path.
+
+## Order and rationale
+
+P0 → P1 → P2 → P3 → P4 → P5 → P6 → P7. P0 and P1 attack the binding constraint
+(weight bytes and core count); P2 attacks TTFT; P3 removes fixed overhead; P4
+makes long context practical; P5 broadens the model set; P6 is the platform
+play; P7 is product work. Correctness gates every phase: the logits comparison
+against llama.cpp stays the acceptance test.

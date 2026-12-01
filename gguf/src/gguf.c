@@ -18,6 +18,52 @@
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
+#if defined(__APPLE__)
+#include <dispatch/dispatch.h>
+#endif
+
+/* The hot loops are independent per output row, so split them over the cores.
+ * On Apple, dispatch_apply hands the rows to the global concurrent queue; on
+ * anything else the same loop runs in order. Small loops stay serial: the
+ * dispatch is only worth it above AIG_PAR_MIN elements. */
+#if defined(__APPLE__)
+/* A concurrent queue with an explicit user-initiated QoS. DISPATCH_APPLY_AUTO
+ * inherits the caller's context and measured 2.5x slower for these bursts. */
+static dispatch_queue_t g_par_queue;
+static void ensure_queue(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INITIATED, 0);
+        g_par_queue = dispatch_queue_create("aig.goose.gguf", attr);
+    });
+}
+#define AIG_PAR_MIN 64
+/* Work below this many multiply-adds is not worth a dispatch: the wake-up
+ * costs more than the rows save. Small projections and short-context
+ * attention stay on the calling thread. */
+#define AIG_PAR_MIN_WORK (1LL << 20)
+#define AIG_PARALLEL(count, work, idx, ...)                                   \
+    do {                                                                      \
+        int64_t _n = (count);                                                 \
+        if (_n >= AIG_PAR_MIN && (work) >= AIG_PAR_MIN_WORK) {                \
+            ensure_queue();                                                   \
+            int64_t _chunks = (_n + 63) / 64;                                 \
+            if (_chunks > 64) { _chunks = 64; }                               \
+            dispatch_apply((size_t)_chunks, g_par_queue,                      \
+                ^(size_t _c) {                                                \
+                    int64_t _lo = (int64_t)_c * _n / _chunks;                 \
+                    int64_t _hi = (int64_t)(_c + 1) * _n / _chunks;           \
+                    for (int64_t idx = _lo; idx < _hi; idx++) { __VA_ARGS__ } \
+                });                                                           \
+        } else {                                                              \
+            for (int64_t idx = 0; idx < _n; idx++) { __VA_ARGS__ }            \
+        }                                                                     \
+    } while (0)
+#else
+#define AIG_PARALLEL(count, work, idx, ...)                                   \
+    for (int64_t idx = 0; idx < (count); idx++) { __VA_ARGS__ }
+#endif
 
 /* ---- the ABI of the slices Goose passes (spec 7.10) ---------------------- */
 
@@ -749,7 +795,7 @@ int64_t aig_gguf_linear(int64_t woff, int64_t bwoff, int64_t rows, int64_t cols,
     const float *xp = x.data;
     float *out = dst.data;
     const float *bias = bwoff >= 0 ? g_w + bwoff : NULL;
-    for (int64_t r = 0; r < rows; r++) {
+    AIG_PARALLEL(rows, rows * cols, r, {
         const float *row = w + r * cols;
         float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
         int64_t i = 0;
@@ -761,7 +807,7 @@ int64_t aig_gguf_linear(int64_t woff, int64_t bwoff, int64_t rows, int64_t cols,
         }
         for (; i < cols; i++) { s0 += row[i] * xp[i]; }
         out[r] = (s0 + s1) + (s2 + s3) + (bias ? bias[r] : 0.0f);
-    }
+    });
     return 0;
 }
 
@@ -790,7 +836,7 @@ int64_t aig_gguf_dots(sl_f32 q, sl_f32 k, int64_t rows, sl_f32 dst) {
     if (hd <= 0 || rows < 0 || k.len != rows * hd || dst.len != rows) {
         return err("dots: bad shape");
     }
-    for (int64_t r = 0; r < rows; r++) {
+    AIG_PARALLEL(rows, rows * hd, r, {
         const float *row = k.data + r * hd;
         const float *x = q.data;
         float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
@@ -803,7 +849,7 @@ int64_t aig_gguf_dots(sl_f32 q, sl_f32 k, int64_t rows, sl_f32 dst) {
         }
         for (; d < hd; d++) { s0 += row[d] * x[d]; }
         dst.data[r] = (s0 + s1) + (s2 + s3);
-    }
+    });
     return 0;
 }
 
@@ -812,12 +858,14 @@ int64_t aig_gguf_accum(sl_f32 scores, sl_f32 v, int64_t rows, sl_f32 dst) {
     if (hd <= 0 || rows < 0 || scores.len != rows || v.len != rows * hd) {
         return err("accum: bad shape");
     }
-    for (int64_t d = 0; d < hd; d++) { dst.data[d] = 0.0f; }
-    for (int64_t r = 0; r < rows; r++) {
-        float s = scores.data[r];
-        const float *row = v.data + r * hd;
-        for (int64_t d = 0; d < hd; d++) { dst.data[d] += s * row[d]; }
-    }
+    /* One thread owns a column of the output, so nothing is shared. */
+    AIG_PARALLEL(hd, rows * hd, d, {
+        float acc = 0.0f;
+        for (int64_t r = 0; r < rows; r++) {
+            acc += scores.data[r] * v.data[r * hd + d];
+        }
+        dst.data[d] = acc;
+    });
     return 0;
 }
 

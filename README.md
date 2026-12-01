@@ -2,7 +2,7 @@
 
 An LLM inference engine written in [Goose](https://github.com/aardappel/goose) —
 the memory-safe systems language with no heap, no GC and no lifetime annotations.
-The repository is a stack of four layers:
+The repository is a stack of five layers:
 
 | layer | directory | status |
 |---|---|---|
@@ -35,6 +35,29 @@ All five layers are in place on Goose v2026.4:
 The engine's own `Model` still fabricates weights from a seed, which keeps every
 decoding step testable without a download. The GGUF layer is the path to a real
 checkpoint and runs behind the same CLI.
+
+## Technical route
+
+The stack is built bottom-up, and each layer is accepted before the next uses
+it:
+
+1. **A tensor library with a C seam.** Dense f32 buffers, destination-passing
+   ops, and flat `simd` kernels that a C or assembly implementation can replace
+   behind the same signatures. A C host drives the exported ABI.
+2. **A transformer whose maths is verifiable.** A seed-initialised model makes
+   every step deterministic, so the forward pass, KV cache and sampling are
+   tested without a download.
+3. **A byte tokenizer and a generation loop.** The engine becomes usable behind
+   one call, and the same interface later hosts a checkpoint's BPE vocabulary.
+4. **A real checkpoint, checked against a reference.** GGUF v3 is parsed in C;
+   Goose holds the model, the KV cache and the Qwen2 forward. Acceptance is not
+   "it prints words": tokenisation equals `llama-tokenize` id for id, and the
+   last-position logits reach cosine 0.99946 with an identical top-1.
+5. **Speed in measured steps.** [`docs/gguf-plan.md`](docs/gguf-plan.md)
+   compares llama.cpp, Quintrit, Colibri and DwarfStar and orders the work:
+   threads (done, 21.4 → 32.8 tok/s), quantised weights (next), batched prefill,
+   mmap, KV in f16, more architectures, Metal. Every step names its gain and
+   its acceptance test; correctness stays the gate.
 
 ## Requirements
 
@@ -175,9 +198,10 @@ program that imports the package. It parses the GGUF header, metadata and
 tensor table; dequantises every tensor once into one contiguous f32 buffer; and
 implements the model's byte-level BPE vocabulary. Goose never holds a pointer:
 a matrix is addressed by its element offset in that buffer. The projection
-matvec and the two attention dot loops are C for speed; the transformer itself
-— RMSNorm, RoPE, grouped-query attention, residuals, sampling — is Goose code
-over the tensor layer's kernels.
+matvec and the two attention dot loops are C for speed, and the large
+projections are split over an explicit `dispatch_apply` queue — the
+transformer itself (RMSNorm, RoPE, grouped-query attention, residuals,
+sampling) is Goose code over the tensor layer's kernels.
 
 **Memory.** The 630 M parameters become 2.5 GB of f32 weights at load, plus a
 50 MB KV cache at a 2048-token window. Loading takes about a second.
@@ -217,22 +241,23 @@ for its quantised dot products, while this engine dequantises the weights and
 multiplies in f32. The two agree on the top token; near-ties (for example
 `blue` vs `yellow` after "primary colors are red,") can order differently.
 
-**Performance.** Qwen2.5-0.5B-Instruct Q4_K_M, Apple M3 Pro, single thread,
-f32 weights, C matvec/attention compiled with `-O3 -ffast-math`, 2048-token
-window:
+**Performance.** Qwen2.5-0.5B-Instruct Q4_K_M, Apple M3 Pro, f32 weights, C
+matvec/attention compiled with `-O3 -ffast-math`, large projections split over
+a user-initiated GCD queue, 2048-token window:
 
 | prompt | prefill | TTFT | decode | TPOT |
 |---|---|---|---|---|
-| 128 | 17.9 tok/s | 7.1 s | 21.4 tok/s | 46.7 ms |
-| 512 | 20.3 tok/s | 25.2 s | 19.6 tok/s | 51.1 ms |
-| 1024 | 20.0 tok/s | 51.2 s | 18.9 tok/s | 52.9 ms |
+| 128 | 28.5 tok/s | 4.5 s | 32.8 tok/s | 30.5 ms |
+| 512 | 30.7 tok/s | 16.7 s | 22.4 tok/s | 44.7 ms |
+| 1024 | 23.1 tok/s | 44.2 s | 18.2 tok/s | 54.9 ms |
 
-Decode speed is flat in the context length because attention's extra work is
-small next to streaming 2.5 GB of weights per token. Prefill is one token at a
-time — there is no batched prompt processing — so TTFT is prompt length times
-about 50 ms. For reference, llama.cpp with Metal on the same machine reports
-about 180 tok/s generation for this file; the gap is the f32 weight store, the
-single thread, and the absence of quantised dot products.
+Decode falls with context because attention still runs in Goose; the weights
+are read in full every token either way. Prefill is one token at a time — there
+is no batched prompt processing — so TTFT is prompt length times about 35 ms.
+For reference, llama.cpp with Metal on the same machine reports about 180 tok/s
+generation for this file; the gap is the f32 weight store, the attention loop,
+and the absence of quantised dot products. `docs/gguf-plan.md` sets out how to
+close it.
 
 ```sh
 goose run tests/gguf_test.goose -- MODEL.gguf    # 11 correctness checks
