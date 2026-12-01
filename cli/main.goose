@@ -2,11 +2,13 @@
 //
 //   goose run cli/main.goose -- --prompt "hello" --max-tokens 16 --seed 7
 //   goose run cli/main.goose -- --prompt "hi" --ids
+//   goose run cli/main.goose -- --config aigoose.conf --prompt "hi"
 //
-// Weights are synthesised from --seed (there is no checkpoint yet), so the
-// bytes are not language. The output is printed escaped, and --ids prints the
-// sampled ids instead, so a run is readable and byte-exact rather than a burst
-// of control characters in the terminal.
+// Without --model (or a configured model) the weights are synthesised from
+// --seed, so the bytes are not language; with a GGUF checkpoint the same
+// command runs the real model. The output is printed escaped, and --ids prints
+// the sampled ids instead, so a run is readable and byte-exact rather than a
+// burst of control characters in the terminal.
 //
 // The model uses a 256-id byte vocabulary and is deliberately tiny: it is the
 // whole stack (tensor -> engine -> facilities) wired together, not a chat bot.
@@ -17,6 +19,7 @@ import tensor from "../tensor";
 import engine from "../engine";
 import facilities from "../facilities";
 import gguf from "../gguf";
+import settings from "../settings";
 
 struct Options {
     max_tokens:  i64,
@@ -30,6 +33,8 @@ struct Options {
     help:        bool,
     model:       u8[4096],   // a fixed path buffer: one growable per struct
     model_len:   i64,
+    config:      u8[4096],   // the file values came from, if any
+    config_len:  i64,
     prompt:      u8[>..],   // the one resizable, so it goes last
 }
 
@@ -55,9 +60,14 @@ fn usage() {
     print("  --sample-seed N     sampling seed; the same value repeats a run (default 42)");
     print("  --ids               print sampled ids instead of escaped bytes");
     print("  --model PATH        run a Qwen2 GGUF checkpoint instead of the demo model");
+    print("  --config PATH       read model, ctx and sampling defaults from a file");
     print("  --ctx N             cap the GGUF context window (default: the model's)");
     print("  --raw               feed --prompt verbatim, without the chat template");
     print("  --help              this text");
+    print("");
+    print("Without --config: $AIGOOSE_CONFIG, ./aigoose.conf, or");
+    print("$HOME/.config/aigoose/config. Flags beat the environment, the");
+    print("environment beats the file, the file beats the built-in defaults.");
 }
 
 fn bad(what: u8[:]) -> i64 {
@@ -70,6 +80,7 @@ fn bad(what: u8[:]) -> i64 {
 fn main() {
     var o = options();
     if o.help { usage(); return; }
+    if o.config_len > 0 { print("config   ", o.config[0..o.config_len]); }
     if o.model_len > 0 {
         exit(run_model(o.model[0..o.model_len], o.prompt[..], o.max_tokens,
             o.temperature, o.top_k, o.ctx, o.sample_seed, o.ids, o.raw));
@@ -226,14 +237,49 @@ fn host_description() -> u8[>..] {
 // --- options ----------------------------------------------------------------
 
 fn options() -> Options {
+    let argv = args();
+
+    // Locate --config first: the file is the base layer, so every flag parsed
+    // below must be able to override what it set.
+    var cfg_path: u8[>..] = [];
+    var has_cfg = false;
+    var k: i64 = 1;
+    while k < argv.len {
+        if argv[k] == "--config" && k + 1 < argv.len {
+            cfg_path.append(argv[k + 1]);
+            has_cfg = true;
+            k += 1;
+        }
+        k += 1;
+    }
+
+    var s = settings::defaults();
+    var used: u8[>..] = [];
+    if has_cfg {
+        let r = settings::load(cfg_path[..], s);
+        if r == 0 { exit(bad(str("cannot read config: ", cfg_path[..]))); }
+        if r < 0 { exit(bad(str("invalid config: ", cfg_path[..]))); }
+        used.append(cfg_path[..]);
+    } else {
+        let r = settings::auto_load(s, used);
+        if r < 0 { exit(bad("invalid config file")); }
+    }
+    // The environment overrides the file, so a shell can point at another
+    // checkpoint without editing anything.
+    settings::apply_env(s);
+
     var o = Options {
-        max_tokens: 16, temperature: 0.8, top_k: 40, seed: 7, sample_seed: 42,
-        ctx:        0, ids: false, raw: false, help: false,
-        model:      [0; 4096], model_len: 0, prompt: [],
+        max_tokens: s.max_tokens, temperature: s.temperature, top_k: s.top_k,
+        seed:       s.seed, sample_seed: s.sample_seed, ctx: s.ctx,
+        ids:        false, raw: s.raw, help: false,
+        model:      [0; 4096], model_len: s.model_len,
+        config:     [0; 4096], config_len: used.len,
+        prompt:     [],
     };
+    for j in s.model_len { o.model[j] = s.model[j]; }
+    for j in used.len { o.config[j] = used[j]; }
     o.prompt.append("hello goose");
 
-    let argv = args();
     var i: i64 = 1;
     while i < argv.len {
         let a = argv[i];
@@ -276,10 +322,13 @@ fn options() -> Options {
             let p = argv[i];
             if p.len >= 4096 { exit(bad("--model path is too long")); }
             o.model_len = 0;
-            for k in p.len {
-                o.model[o.model_len] = p[k];
+            for k2 in p.len {
+                o.model[o.model_len] = p[k2];
                 o.model_len += 1;
             }
+        } else if a == "--config" && has_next {
+            // Already read above; skip its value here.
+            i += 1;
         } else if a == "--ctx" && has_next {
             i += 1;
             let v, ok = parse_int(argv[i]);

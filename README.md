@@ -85,6 +85,7 @@ engine/engine.goose   package entry point
 facilities/tokenizer.goose  byte-level text <-> token ids
 facilities/generate.goose   prompt prefill and the sampling decode loop
 facilities/facilities.goose package entry point
+settings/settings.goose  model path and sampling from a config file (or the environment)
 gguf/gguf.goose       package entry point
 gguf/capi.goose       Config and the extern fns to the C seam
 gguf/model.goose      QwenModel: load, norm copies, KV arena, reset
@@ -387,13 +388,16 @@ goose check tensor/tensor.goose          # typecheck the tensor package
 goose check engine/engine.goose          # typecheck the engine package
 goose check facilities/facilities.goose  # typecheck the facilities package
 goose check gguf/gguf.goose              # typecheck the GGUF package
+goose check settings/settings.goose      # typecheck the settings package
 goose run tests/tensor_test.goose        # 53 tensor checks
 goose run tests/engine_test.goose        # 32 engine checks
 goose run tests/facilities_test.goose    # 14 facilities checks
+goose run tests/settings_test.goose      # 27 config parser checks
 goose run tests/gguf_test.goose -- MODEL.gguf    # 11 checkpoint checks
 goose run examples/tensor_demo.goose     # a miniature transformer step
 goose run cli/main.goose -- --prompt hi  # one generation, escaped
 goose run cli/main.goose -- --model MODEL.gguf --prompt hi --temperature 0
+goose run cli/main.goose -- --config examples/aigoose.conf --prompt hi
 goose run cli/chat.goose -- --dump       # one TUI frame, no terminal
 sh tests/ffi_test.sh                     # C host -> zero-copy Goose kernels
 sh tests/run.sh                          # all of the above
@@ -401,6 +405,27 @@ sh tests/run.sh                          # all of the above
 # the checkpoint tests run only when a model is present
 AIGOOSE_MODEL=/path/to/model.gguf sh tests/run.sh
 ```
+
+**Config file.** Anything a run needs can live in one text file instead of the
+command line:
+
+```ini
+# examples/aigoose.conf
+model = /Volumes/aiModel/LLModels/aigoose-models/qwen2.5-0.5b-instruct-q4_k_m.gguf
+ctx = 2048
+max_tokens = 256
+temperature = 0.7
+top_k = 40
+raw = false
+```
+
+`--config PATH` reads that file; without the flag the CLI searches
+`$AIGOOSE_CONFIG`, `./aigoose.conf`, then `$HOME/.config/aigoose/config`.
+Every key is optional and unknown keys are a startup error, so a typo fails
+instead of silently doing nothing. Precedence is command-line flags, then
+`AIGOOSE_MODEL` / the environment, then the file, then the built-in defaults.
+[`examples/aigoose.conf`](examples/aigoose.conf) is a complete template; the
+parser is [`settings/settings.goose`](settings/settings.goose).
 
 Using the packages from a checkout:
 
