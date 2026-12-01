@@ -96,7 +96,8 @@ typedef struct {
     uint64_t dims[4];
     uint64_t off;      /* bytes from the start of the data section */
     int64_t  ne;       /* number of elements */
-    int64_t  woff;     /* element offset into g_w */
+    int64_t  byte_size;
+    const uint8_t *data;  /* into g_file, at the start of the tensor */
 } Tensor;
 
 /* ---- process state ------------------------------------------------------ */
@@ -108,8 +109,13 @@ static uint64_t g_data_off;
 static Tensor  *g_ts;
 static int64_t  g_nt;
 
-static float   *g_w;      /* all weights, dequantised, row-major */
-static int64_t  g_wn;
+/* Activation quantisation, one Q8_0 block per 32 columns. Reused by every
+ * projection and rebuilt per call; no per-thread state is needed because the
+ * row loop only reads it. */
+static int8_t  *g_qx;
+static float   *g_qdx;
+static int32_t *g_qsum;
+static int64_t  g_qcap;
 
 static Cfg      g_cfg;
 static int      g_open;
@@ -715,22 +721,49 @@ static void deq_q6_K(const uint8_t *p, float *y, int64_t ne) {
     }
 }
 
-static int dequant_tensor(const Tensor *t) {
-    const uint8_t *p = g_file + g_data_off + t->off;
-    float *y = g_w + t->woff;
+/* The block shape of each supported weight type. */
+static int64_t type_block(uint32_t t) {
+    if (t == GGUF_Q5_0 || t == GGUF_Q8_0) { return 32; }
+    if (t == GGUF_Q4_K || t == GGUF_Q6_K) { return 256; }
+    return 1;
+}
+
+static int64_t type_block_bytes(uint32_t t) {
+    if (t == GGUF_Q5_0) { return 22; }
+    if (t == GGUF_Q8_0) { return 34; }
+    if (t == GGUF_Q4_K) { return 144; }
+    if (t == GGUF_Q6_K) { return 210; }
+    return 0;
+}
+
+/* Bytes in one row of `cols` values, or -1 if the type does not divide it. */
+static int64_t row_bytes(uint32_t t, int64_t cols) {
+    if (t == GGUF_F32) { return cols * 4; }
+    if (t == GGUF_F16) { return cols * 2; }
+    int64_t blk = type_block(t), bb = type_block_bytes(t);
+    if (bb == 0 || cols <= 0 || cols % blk != 0) { return -1; }
+    return cols / blk * bb;
+}
+
+/* Expand one row of a tensor into f32. Used for the token embedding, whose
+ * row is one token, and for 1-D vectors. */
+static int dequant_row(const Tensor *t, int64_t row, float *dst, int64_t cols) {
+    int64_t rb = row_bytes(t->type, cols);
+    if (rb < 0 || row < 0 || (row + 1) * rb > t->byte_size) { return 0; }
+    const uint8_t *p = t->data + row * rb;
     switch (t->type) {
         case GGUF_F32:
-            memcpy(y, p, (size_t)t->ne * 4);
+            memcpy(dst, p, (size_t)cols * 4);
             return 1;
         case GGUF_F16:
-            for (int64_t i = 0; i < t->ne; i++) {
-                y[i] = f16_to_f32((uint16_t)(p[i * 2] | (p[i * 2 + 1] << 8)));
+            for (int64_t i = 0; i < cols; i++) {
+                dst[i] = f16_to_f32((uint16_t)(p[i * 2] | (p[i * 2 + 1] << 8)));
             }
             return 1;
-        case GGUF_Q5_0: deq_q5_0(p, y, t->ne); return 1;
-        case GGUF_Q8_0: deq_q8_0(p, y, t->ne); return 1;
-        case GGUF_Q4_K: deq_q4_K(p, y, t->ne); return 1;
-        case GGUF_Q6_K: deq_q6_K(p, y, t->ne); return 1;
+        case GGUF_Q5_0: deq_q5_0(p, dst, cols); return 1;
+        case GGUF_Q8_0: deq_q8_0(p, dst, cols); return 1;
+        case GGUF_Q4_K: deq_q4_K(p, dst, cols); return 1;
+        case GGUF_Q6_K: deq_q6_K(p, dst, cols); return 1;
         default: return 0;
     }
 }
@@ -744,7 +777,7 @@ static int type_supported(uint32_t t) {
 
 static int64_t find_tensor(const char *name) {
     for (int64_t i = 0; i < g_nt; i++) {
-        if (strcmp(g_ts[i].name, name) == 0) { return g_ts[i].woff; }
+        if (strcmp(g_ts[i].name, name) == 0) { return i; }
     }
     return -1;
 }
@@ -784,47 +817,257 @@ int64_t aig_gguf_config(void *out) {
 
 int64_t aig_gguf_vocab_size(void) { return g_open ? g_cfg.n_vocab : -1; }
 
-/* ---- linear algebra over the weight buffer ------------------------------ */
+/* ---- linear algebra over quantised weights ------------------------------ */
 
-int64_t aig_gguf_linear(int64_t woff, int64_t bwoff, int64_t rows, int64_t cols,
-        sl_f32 x, sl_f32 dst) {
-    if (!g_open) { return err("linear: no model is open"); }
-    if (woff < 0 || rows < 0 || cols < 0) { return err("linear: bad tensor"); }
+/* Q8_0 quantisation of the activation vector: one scale per 32 values, plus
+ * the block sum that Q4_K's min term needs. */
+static int ensure_quant(int64_t cols) {
+    if (cols <= g_qcap) { return 1; }
+    int8_t *qx = (int8_t *)malloc((size_t)cols);
+    float *dx = (float *)malloc((size_t)(cols / 32) * sizeof(float));
+    int32_t *bs = (int32_t *)malloc((size_t)(cols / 32) * sizeof(int32_t));
+    if (!qx || !dx || !bs) {
+        free(qx); free(dx); free(bs);
+        return 0;
+    }
+    free(g_qx); free(g_qdx); free(g_qsum);
+    g_qx = qx; g_qdx = dx; g_qsum = bs; g_qcap = cols;
+    return 1;
+}
+
+static void quantize_q8(const float *x, int64_t cols) {
+    for (int64_t b = 0; b < cols / 32; b++) {
+        const float *xb = x + b * 32;
+        float amax = 0.0f;
+        for (int i = 0; i < 32; i++) {
+            float a = fabsf(xb[i]);
+            if (a > amax) { amax = a; }
+        }
+        float d = amax / 127.0f;
+        float id = d > 0.0f ? 1.0f / d : 0.0f;
+        int32_t sum = 0;
+        for (int i = 0; i < 32; i++) {
+            int q = (int)roundf(xb[i] * id);
+            if (q > 127) { q = 127; }
+            if (q < -127) { q = -127; }
+            g_qx[b * 32 + i] = (int8_t)q;
+            sum += q;
+        }
+        g_qdx[b] = d;
+        g_qsum[b] = sum;
+    }
+}
+
+static float dot_f32_row(const float *w, const float *x, int64_t n) {
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    int64_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        s0 += w[i + 0] * x[i + 0];
+        s1 += w[i + 1] * x[i + 1];
+        s2 += w[i + 2] * x[i + 2];
+        s3 += w[i + 3] * x[i + 3];
+    }
+    for (; i < n; i++) { s0 += w[i] * x[i]; }
+    return (s0 + s1) + (s2 + s3);
+}
+
+static float dot_f16_row(const uint8_t *row, const float *x, int64_t n) {
+    float s0 = 0.0f, s1 = 0.0f;
+    for (int64_t i = 0; i < n; i++) {
+        uint16_t h = (uint16_t)(row[i * 2] | (row[i * 2 + 1] << 8));
+        float v = f16_to_f32(h) * x[i];
+        if (i & 1) { s1 += v; } else { s0 += v; }
+    }
+    return s0 + s1;
+}
+
+/* Q5_0 row: f16 d, 5-bit values (4 low bits in qs, the high bit in qh). */
+static float dot_q5_0_row(const uint8_t *row, int64_t cols) {
+    float y = 0.0f;
+    for (int64_t b = 0; b < cols / 32; b++) {
+        const uint8_t *p = row + b * 22;
+        float d = f16_to_f32((uint16_t)(p[0] | (p[1] << 8)));
+        uint32_t qh = (uint32_t)p[2] | ((uint32_t)p[3] << 8) |
+            ((uint32_t)p[4] << 16) | ((uint32_t)p[5] << 24);
+        const uint8_t *qs = p + 6;
+        int32_t sum = 0;
+        for (int j = 0; j < 16; j++) {
+            int xh0 = (int)(((qh >> j) << 4) & 0x10);
+            int xh1 = (int)((qh >> (j + 12)) & 0x10);
+            int q0 = (int)((qs[j] & 0x0F) | xh0) - 16;
+            int q1 = (int)((qs[j] >> 4) | xh1) - 16;
+            sum += q0 * (int)g_qx[b * 32 + j] +
+                q1 * (int)g_qx[b * 32 + j + 16];
+        }
+        y += g_qdx[b] * d * (float)sum;
+    }
+    return y;
+}
+
+static float dot_q8_0_row(const uint8_t *row, int64_t cols) {
+    float y = 0.0f;
+    for (int64_t b = 0; b < cols / 32; b++) {
+        const uint8_t *p = row + b * 34;
+        float d = f16_to_f32((uint16_t)(p[0] | (p[1] << 8)));
+        const int8_t *qs = (const int8_t *)(p + 2);
+        int32_t sum = 0;
+        for (int j = 0; j < 32; j++) {
+            sum += (int)qs[j] * (int)g_qx[b * 32 + j];
+        }
+        y += g_qdx[b] * d * (float)sum;
+    }
+    return y;
+}
+
+/* Q4_K row: 256 values per super-block, 6-bit scales and mins, 4-bit values.
+ * The value is d*sc*q - dmin*m, so the dot is d*sc*sum(q*qx) - dmin*m*sum(qx). */
+static float dot_q4_K_row(const uint8_t *row, int64_t cols) {
+    float y = 0.0f;
+    for (int64_t blk = 0; blk < cols / 256; blk++) {
+        const uint8_t *b = row + blk * 144;
+        float d = f16_to_f32((uint16_t)(b[0] | (b[1] << 8)));
+        float dmin = f16_to_f32((uint16_t)(b[2] | (b[3] << 8)));
+        const uint8_t *scales = b + 4;
+        const uint8_t *q = b + 16;
+        int64_t o = blk * 256;
+        int is = 0;
+        for (int j = 0; j < 256; j += 64) {
+            uint8_t sc, mm;
+            int32_t s0 = 0, s1 = 0;
+            get_scale_min_k4(is + 0, scales, &sc, &mm);
+            for (int l = 0; l < 32; l++) {
+                s0 += (int)(q[l] & 0x0F) * (int)g_qx[o + j + l];
+            }
+            int64_t g0 = (o + j) / 32;
+            y += g_qdx[g0] * (d * (float)sc * (float)s0 -
+                dmin * (float)mm * (float)g_qsum[g0]);
+
+            get_scale_min_k4(is + 1, scales, &sc, &mm);
+            for (int l = 0; l < 32; l++) {
+                s1 += (int)(q[l] >> 4) * (int)g_qx[o + j + 32 + l];
+            }
+            int64_t g1 = (o + j + 32) / 32;
+            y += g_qdx[g1] * (d * (float)sc * (float)s1 -
+                dmin * (float)mm * (float)g_qsum[g1]);
+
+            q += 32; is += 2;
+        }
+    }
+    return y;
+}
+
+/* Q6_K row: 256 values, 4-bit lows plus 2-bit highs, 16 int8 scales, f16 d. */
+static float dot_q6_K_row(const uint8_t *row, int64_t cols) {
+    float y = 0.0f;
+    for (int64_t blk = 0; blk < cols / 256; blk++) {
+        const uint8_t *b = row + blk * 210;
+        const uint8_t *ql = b;
+        const uint8_t *qh = b + 128;
+        const int8_t *sc = (const int8_t *)(b + 192);
+        float d = f16_to_f32((uint16_t)(b[208] | (b[209] << 8)));
+        int64_t o = blk * 256;
+        for (int half = 0; half < 2; half++) {
+            const uint8_t *qlh = ql + half * 64;
+            const uint8_t *qhh = qh + half * 32;
+            const int8_t *sch = sc + half * 8;
+            int64_t base = o + half * 128;
+            int32_t isum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            for (int l = 0; l < 32; l++) {
+                int g = l / 16;
+                int q1 = (int)((qlh[l + 0] & 0xF) | (((qhh[l] >> 0) & 3) << 4)) - 32;
+                int q2 = (int)((qlh[l + 32] & 0xF) | (((qhh[l] >> 2) & 3) << 4)) - 32;
+                int q3 = (int)((qlh[l + 0] >> 4) | (((qhh[l] >> 4) & 3) << 4)) - 32;
+                int q4 = (int)((qlh[l + 32] >> 4) | (((qhh[l] >> 6) & 3) << 4)) - 32;
+                isum[g + 0] += q1 * (int)g_qx[base + l];
+                isum[g + 2] += q2 * (int)g_qx[base + 32 + l];
+                isum[g + 4] += q3 * (int)g_qx[base + 64 + l];
+                isum[g + 6] += q4 * (int)g_qx[base + 96 + l];
+            }
+            for (int g = 0; g < 8; g++) {
+                int64_t pos = base + g * 16;
+                y += g_qdx[pos / 32] * d * (float)sch[g] * (float)isum[g];
+            }
+        }
+    }
+    return y;
+}
+
+int64_t aig_gguf_linear(int64_t h, int64_t bh, sl_f32 x, sl_f32 dst) {
+    if (!g_open || h < 0 || h >= g_nt) { return err("linear: bad tensor"); }
+    const Tensor *t = &g_ts[h];
+    if (t->nd < 1 || t->nd > 2) { return err("linear: rank"); }
+    int64_t cols = (int64_t)t->dims[0];
+    int64_t rows = t->nd == 2 ? (int64_t)t->dims[1] : 1;
     if (x.len != cols || dst.len != rows) { return err("linear: bad shape"); }
-    const float *w = g_w + woff;
+    int64_t rb = row_bytes(t->type, cols);
+    if (rb < 0) { return err("linear: unsupported type or width"); }
+
+    const float *bias = NULL;
+    if (bh >= 0) {
+        if (bh >= g_nt) { return err("linear: bad bias"); }
+        const Tensor *bt = &g_ts[bh];
+        if (bt->type != GGUF_F32 || bt->ne != rows) {
+            return err("linear: bias must be f32 and match the rows");
+        }
+        bias = (const float *)bt->data;
+    }
+
+    if (t->type != GGUF_F32 && t->type != GGUF_F16) {
+        if (!ensure_quant(cols)) { return err("linear: out of memory"); }
+        quantize_q8(x.data, cols);
+    }
+
+    const uint8_t *wbase = t->data;
     const float *xp = x.data;
     float *out = dst.data;
-    const float *bias = bwoff >= 0 ? g_w + bwoff : NULL;
+    uint32_t type = t->type;
     AIG_PARALLEL(rows, rows * cols, r, {
-        const float *row = w + r * cols;
-        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-        int64_t i = 0;
-        for (; i + 4 <= cols; i += 4) {
-            s0 += row[i + 0] * xp[i + 0];
-            s1 += row[i + 1] * xp[i + 1];
-            s2 += row[i + 2] * xp[i + 2];
-            s3 += row[i + 3] * xp[i + 3];
+        const uint8_t *row = wbase + (size_t)r * rb;
+        float s;
+        switch (type) {
+            case GGUF_F32: s = dot_f32_row((const float *)row, xp, cols); break;
+            case GGUF_F16: s = dot_f16_row(row, xp, cols); break;
+            case GGUF_Q5_0: s = dot_q5_0_row(row, cols); break;
+            case GGUF_Q8_0: s = dot_q8_0_row(row, cols); break;
+            case GGUF_Q4_K: s = dot_q4_K_row(row, cols); break;
+            case GGUF_Q6_K: s = dot_q6_K_row(row, cols); break;
+            default: s = 0.0f; break;
         }
-        for (; i < cols; i++) { s0 += row[i] * xp[i]; }
-        out[r] = (s0 + s1) + (s2 + s3) + (bias ? bias[r] : 0.0f);
+        out[r] = s + (bias ? bias[r] : 0.0f);
     });
     return 0;
 }
 
-int64_t aig_gguf_copy(int64_t woff, sl_f32 dst) {
-    if (!g_open || woff < 0 || woff + dst.len > g_wn) {
-        return err("copy: bad tensor");
+int64_t aig_gguf_copy(int64_t h, sl_f32 dst) {
+    if (!g_open || h < 0 || h >= g_nt) { return err("copy: bad tensor"); }
+    const Tensor *t = &g_ts[h];
+    if (t->ne != dst.len) { return err("copy: bad shape"); }
+    if (t->type == GGUF_F32) {
+        memcpy(dst.data, t->data, (size_t)dst.len * 4);
+        return 0;
     }
-    memcpy(dst.data, g_w + woff, (size_t)dst.len * 4);
-    return 0;
+    if (t->type == GGUF_F16) {
+        for (int64_t i = 0; i < dst.len; i++) {
+            dst.data[i] = f16_to_f32((uint16_t)(t->data[i * 2] |
+                (t->data[i * 2 + 1] << 8)));
+        }
+        return 0;
+    }
+    return err("copy: only f32 and f16 vectors are supported");
 }
 
-int64_t aig_gguf_embed(int64_t woff, int64_t cols, int64_t token, sl_f32 dst) {
-    if (!g_open || woff < 0 || token < 0 || token >= g_cfg.n_vocab ||
-            cols != g_cfg.n_embd || dst.len != cols) {
-        return err("embed: bad request");
+int64_t aig_gguf_embed(int64_t h, int64_t token, sl_f32 dst) {
+    if (!g_open || h < 0 || h >= g_nt) { return err("embed: bad tensor"); }
+    const Tensor *t = &g_ts[h];
+    if (t->nd != 2) { return err("embed: not a matrix"); }
+    int64_t cols = (int64_t)t->dims[0];
+    int64_t rows = (int64_t)t->dims[1];
+    if (dst.len != cols || token < 0 || token >= rows) {
+        return err("embed: bad token or shape");
     }
-    memcpy(dst.data, g_w + woff + token * cols, (size_t)cols * 4);
+    if (!dequant_row(t, token, dst.data, cols)) {
+        return err("embed: cannot dequantise the row");
+    }
     return 0;
 }
 
@@ -874,7 +1117,10 @@ int64_t aig_gguf_accum(sl_f32 scores, sl_f32 v, int64_t rows, sl_f32 dst) {
 static void free_state(void) {
     free(g_file);        g_file = NULL;
     free(g_ts);          g_ts = NULL;
-    free(g_w);           g_w = NULL;
+    free(g_qx);          g_qx = NULL;
+    free(g_qdx);         g_qdx = NULL;
+    free(g_qsum);        g_qsum = NULL;
+    g_qcap = 0;
     free(g_vocab);       g_vocab = NULL;
     free(g_tok_off);     g_tok_off = NULL;
     free(g_tok_len);     g_tok_len = NULL;
@@ -885,7 +1131,7 @@ static void free_state(void) {
     free(g_vhash);       g_vhash = NULL;
     free(g_mkeys);       g_mkeys = NULL;
     free(g_mvals);       g_mvals = NULL;
-    g_fsize = 0; g_data_off = 0; g_nt = 0; g_wn = 0;
+    g_fsize = 0; g_data_off = 0; g_nt = 0;
     g_vocab_used = g_vocab_cap = 0;
     g_merges_used = g_merges_cap = 0;
     g_n_tok = 0; g_n_mg = 0; g_vhash_n = 0; g_mhash_n = 0;
@@ -1082,8 +1328,8 @@ bad:
     g_data_off = (r.pos + alignment - 1) / alignment * alignment;
     if (g_data_off > g_fsize) { free_state(); return err("gguf: bad data offset"); }
 
-    /* element counts and weight offsets */
-    int64_t total = 0;
+    /* element counts, row sizes and data pointers. Nothing is expanded:
+     * the file is the weight store. */
     for (int64_t i = 0; i < g_nt; i++) {
         Tensor *t = &g_ts[i];
         int64_t ne = 1;
@@ -1093,22 +1339,17 @@ bad:
             }
             ne *= (int64_t)t->dims[d];
         }
-        int64_t block = (t->type == GGUF_Q4_K || t->type == GGUF_Q6_K) ? 256 :
-            (t->type == GGUF_Q5_0 || t->type == GGUF_Q8_0) ? 32 : 1;
+        int64_t block = type_block(t->type);
         if (ne % block != 0) { free_state(); return err("gguf: ragged quantised tensor"); }
+        int64_t cols = t->nd >= 1 ? (int64_t)t->dims[0] : 1;
+        int64_t rows = ne / (cols > 0 ? cols : 1);
+        int64_t rb = row_bytes(t->type, cols);
+        if (rb < 0) { free_state(); return err("gguf: unsupported tensor width"); }
         t->ne = ne;
-        t->woff = total;
-        total += ne;
-        if (total > (int64_t)(12LL << 30)) {
-            free_state(); return err("gguf: model is too large for the f32 weight store");
-        }
-    }
-    g_wn = total;
-    g_w = (float *)malloc((size_t)total * sizeof(float));
-    if (!g_w) { free_state(); return err("gguf: out of memory for weights"); }
-    for (int64_t i = 0; i < g_nt; i++) {
-        if (!dequant_tensor(&g_ts[i])) {
-            free_state(); return err("gguf: dequantisation failed");
+        t->byte_size = rb * rows;
+        t->data = g_file + g_data_off + t->off;
+        if (g_data_off + t->off + (uint64_t)t->byte_size > g_fsize) {
+            free_state(); return err("gguf: tensor runs past the end of the file");
         }
     }
 
@@ -1167,9 +1408,8 @@ bad:
         }
     }
 
-    /* the file bytes, the merge strings and the token types are no longer
-     * needed; the weights and the packed vocabulary are */
-    free(g_file); g_file = NULL; g_fsize = 0;
+    /* The merge strings and token types are no longer needed; the file
+     * bytes stay, because they are the weight store. */
     free(g_merges); g_merges = NULL; g_merges_used = g_merges_cap = 0;
     free(g_mg_off); g_mg_off = NULL;
     free(g_mg_len);  g_mg_len = NULL;

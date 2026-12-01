@@ -1,10 +1,10 @@
 // gguf/model.goose -- a Qwen2 checkpoint behind the engine.
 //
-// The weights stay in C: a quantised GGUF is dequantised once at load into one
-// f32 buffer, and the forward pass addresses a matrix by its offset there. What
-// Goose owns is the small state that changes per token: the KV cache and the
-// per-layer RMSNorm scales, both in `mem`, the one growable this struct may
-// hold. Every other field is fixed-size, so the model is an ordinary value.
+// The weights stay in C, in the quantised form the file was written in: the C
+// kernels expand a block only when a row is multiplied. What Goose owns is the
+// small state that changes per token -- the KV cache and the per-layer RMSNorm
+// scales, both in `mem`, the one growable this struct may hold. Every other
+// field is fixed-size, so the model is an ordinary value.
 
 namespace gguf;
 

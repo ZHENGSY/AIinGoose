@@ -1,9 +1,9 @@
 // gguf/capi.goose -- the C seam of the GGUF layer.
 //
-// The C part (src/gguf.c) parses a GGUF file, dequantises every tensor once
-// into one f32 weight buffer, and tokenises with the model's own BPE
-// vocabulary. Goose never sees a pointer: a weight is addressed by its element
-// offset in that buffer, which is what the two lookup functions return.
+// The C part (src/gguf.c) parses a GGUF file, keeps the quantised tensors
+// where they are in the mapped bytes, and tokenises with the model's own BPE
+// vocabulary. Goose never sees a pointer: a tensor is a small integer handle,
+// which is what the two lookup functions return.
 //
 // Roles:
 //   global  0 token embedding, 1 final norm, 2 output head, 3 output bias
@@ -41,10 +41,9 @@ extern fn aig_gguf_close() -> i64;
 extern fn aig_gguf_config(out: Config&) -> i64;
 extern fn aig_gguf_global(role: i64) -> i64;
 extern fn aig_gguf_layer(layer: i64, role: i64) -> i64;
-extern fn aig_gguf_linear(woff: i64, bwoff: i64, rows: i64, cols: i64,
-    x: const f32[:], dst: f32[:]) -> i64;
-extern fn aig_gguf_copy(woff: i64, dst: f32[:]) -> i64;
-extern fn aig_gguf_embed(woff: i64, cols: i64, token: i64, dst: f32[:]) -> i64;
+extern fn aig_gguf_linear(h: i64, bh: i64, x: const f32[:], dst: f32[:]) -> i64;
+extern fn aig_gguf_copy(h: i64, dst: f32[:]) -> i64;
+extern fn aig_gguf_embed(h: i64, token: i64, dst: f32[:]) -> i64;
 extern fn aig_gguf_dots(q: const f32[:], k: const f32[:], rows: i64, dst: f32[:]) -> i64;
 extern fn aig_gguf_accum(scores: const f32[:], v: const f32[:], rows: i64, dst: f32[:]) -> i64;
 extern fn aig_gguf_tokenize(text: const u8[:], out: i64[:]) -> i64;

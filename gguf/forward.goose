@@ -65,7 +65,7 @@ fn forward_into(m: QwenModel&, token: i64, logits: f32[:]) {
     var scores = scratch[off..off + m.ctx];
 
     // token embedding; there is no learned position table
-    aig_gguf_embed(m.tok_emb, ne, token, x);
+    aig_gguf_embed(m.tok_emb, token, x);
 
     // the rotation is the same for every head at this position
     for i in half {
@@ -84,9 +84,9 @@ fn forward_into(m: QwenModel&, token: i64, logits: f32[:]) {
         // --- attention ---
         let nb = l * 2 * ne;
         tensor::rms_norm_weighted_rows_into_raw(h, x, mem[nb..nb + ne], ne, cfg.eps);
-        aig_gguf_linear(lt.wq, lt.bq, ne, ne, h, q);
-        aig_gguf_linear(lt.wk, lt.bk, kv_dim, ne, h, k);
-        aig_gguf_linear(lt.wv, lt.bv, kv_dim, ne, h, v);
+        aig_gguf_linear(lt.wq, lt.bq, h, q);
+        aig_gguf_linear(lt.wk, lt.bk, h, k);
+        aig_gguf_linear(lt.wv, lt.bv, h, v);
 
         for head in nh { rope_head(q, head * hd, half, cos_t, sin_t); }
         for head in nkv { rope_head(k, head * hd, half, cos_t, sin_t); }
@@ -115,21 +115,21 @@ fn forward_into(m: QwenModel&, token: i64, logits: f32[:]) {
                 pos + 1, attn[head * hd..head * hd + hd]);
         }
 
-        aig_gguf_linear(lt.wo, -1, ne, ne, attn, h);
+        aig_gguf_linear(lt.wo, -1, attn, h);
         tensor::add_in_place_raw(x, h);
 
         // --- SwiGLU feed-forward ---
         let fb = nb + ne;
         tensor::rms_norm_weighted_rows_into_raw(h, x, mem[fb..fb + ne], ne, cfg.eps);
-        aig_gguf_linear(lt.w1, -1, nf, ne, h, g1);
-        aig_gguf_linear(lt.w3, -1, nf, ne, h, g3);
+        aig_gguf_linear(lt.w1, -1, h, g1);
+        aig_gguf_linear(lt.w3, -1, h, g3);
         tensor::silu_mul_into_raw(g1, g1, g3);
-        aig_gguf_linear(lt.w2, -1, ne, nf, g1, h);
+        aig_gguf_linear(lt.w2, -1, g1, h);
         tensor::add_in_place_raw(x, h);
     }
 
     let ob = 2 * cfg.n_layer * ne;
     tensor::rms_norm_weighted_rows_into_raw(h, x, mem[ob..ob + ne], ne, cfg.eps);
-    aig_gguf_linear(m.out_w, -1, cfg.n_vocab, ne, h, logits);
+    aig_gguf_linear(m.out_w, -1, h, logits);
     m.pos = pos + 1;
 }

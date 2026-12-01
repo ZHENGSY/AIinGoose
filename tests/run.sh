@@ -23,9 +23,12 @@ echo "== unit tests =="
 "$GOOSE" run tests/engine_test.goose || fail "tests/engine_test.goose"
 "$GOOSE" run tests/facilities_test.goose || fail "tests/facilities_test.goose"
 
-# The GGUF path needs a real checkpoint. Name one with AIGOOSE_MODEL, or leave
-# the default cache location from the README; without either, this is skipped.
-MODEL=${AIGOOSE_MODEL:-"$HOME/.cache/aigoose-models/qwen2.5-0.5b-instruct-q4_k_m.gguf"}
+# The GGUF path needs a real checkpoint. Name one with AIGOOSE_MODEL; otherwise
+# the tests look in the models volume, then in the cache directory.
+MODEL=${AIGOOSE_MODEL:-"/Volumes/aiModel/LLModels/aigoose-models/qwen2.5-0.5b-instruct-q4_k_m.gguf"}
+if [ ! -f "$MODEL" ]; then
+    MODEL="$HOME/.cache/aigoose-models/qwen2.5-0.5b-instruct-q4_k_m.gguf"
+fi
 if [ -f "$MODEL" ]; then
     echo "== gguf (Qwen2 checkpoint) =="
     "$GOOSE" run tests/gguf_test.goose -- "$MODEL" || fail "tests/gguf_test.goose"

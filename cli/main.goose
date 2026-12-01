@@ -219,7 +219,7 @@ fn run_model(path: const u8[:], prompt: const u8[:], max_tokens: i64,
 // compiler flags are the two facts a tok/s number cannot be compared without.
 fn host_description() -> u8[>..] {
     var out: u8[>..] = [];
-    out.append("apple-silicon, f32 weights, C matvec/attention (-O3), GCD threads");
+    out.append("apple-silicon, quantised weights in place, C matvec/attention (-O3), GCD threads");
     return out;
 }
 

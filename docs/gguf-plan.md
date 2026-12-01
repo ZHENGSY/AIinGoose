@@ -1,12 +1,12 @@
 # GGUF: from a correct engine to a fast one
 
 The checkpoint path is correct — tokenisation matches llama.cpp id for id and
-the last-position logits agree to cosine 0.99946 with the same top-1 — and,
-after the threading pass, it decodes at 32.8 tok/s on a short context. It still
-holds 2.5 GB of f32 weights, has no batched prefill and no GPU path. This note
-compares the reference engines, names the gaps, and sets the order in which to
-close them. Each phase states what changes, what it buys, and how it is
-accepted.
+the last-position logits agree to cosine 0.99952 with the same top-1 — and it
+now holds 468 MB of quantised weights, decodes at 31.5 tok/s on a short
+context, and keeps the whole file as the weight store. What remains is speed:
+SIMD dots, batched prefill, mmap and a GPU path. This note compares the
+reference engines, names the gaps, and sets the order in which to close them.
+Each phase states what changes, what it buys, and how it is accepted.
 
 ## What the reference engines do
 
@@ -35,11 +35,11 @@ Python in the hot path, and a native server instead of a wrapper.
 
 | property | this engine | llama.cpp |
 |---|---|---|
-| weights in memory | f32, 4 B/param (2.5 GB for 0.5B) | quantised, ~0.56 B/param (470 MB) |
-| dot product | f32 matvec, 4 accumulators | int8×int4/int8 SIMD |
+| weights in memory | quantised in place, 468 MB for 0.5B | quantised, ~470 MB |
+| dot product | scalar integer dots over quantised rows, Q8_0 activations | int8×int4/int8 SIMD |
 | threads | GCD over projections above 1 M MACs | thread pool over rows |
 | prompt processing | one token at a time | batched prefill |
-| file | read into RAM, dequantised at load | `mmap` |
+| file | read into RAM, used in place | `mmap` |
 | KV cache | f32 | f16 / quantised options |
 | GPU | none | Metal backend |
 | architectures | Qwen2 | most GGUF families |
@@ -54,7 +54,8 @@ reports about 180 tok/s generation for the same file.
 | phase | state | result |
 |---|---|---|
 | P0 threads | **done** | 21.4 → 32.8 tok/s short context; prefill 17.9 → 28.5 tok/s; logits bit-identical |
-| P1 quantised weights | **in progress** | target ~470 MB resident, ≥ 2× decode |
+| P1 quantised weights | **done** | 2.5 GB → 468 MB; decode unchanged (31.5 / 22.5 / 18.1 tok/s); logits cosine 0.99952 |
+| P1b SIMD dots | **next** | target 2–4× decode over the scalar integer dots |
 | P2 batched prefill | planned | target TTFT under 5 s for 1 K tokens |
 | P3 mmap | planned | target load under 50 ms |
 | P4 KV f16 | planned | target half the cache |
@@ -92,7 +93,7 @@ Logits are bit-identical to the serial version. Three things were learned:
 
 The rest of the headroom is memory traffic, which is P1's job.
 
-### P1 — keep the weights quantised (in progress)
+### P1 — keep the weights quantised (done)
 
 Stop expanding every tensor into f32. Keep the GGUF bytes as the weight store
 and add fused kernels: quantise the activation vector once per projection to
@@ -134,6 +135,33 @@ and 1.5B–3B files become practical. *Accept:* the same 11 checks; logits again
 llama.cpp within cosine 0.999 with the same top-1 (activation quantisation adds
 a little error on top of the f32 engine's 0.99946); memory under 1 GB for the
 0.5B file; the benchmark table refreshed.
+
+**Result.** The target was met on memory and correctness, not on speed:
+resident weights fell from 2.5 GB to 468 MB, load is now a single file read
+(no expand pass), and the logits improved slightly — cosine 0.99952, same
+top-1, max error 0.57 — because Q8_0 activations resemble what llama.cpp does
+more closely than exact f32 did. Decode stayed at 31.5 / 22.5 / 18.1 tok/s:
+the row dots are scalar integer code and the decode loop is compute-bound, so
+the 5× traffic reduction does not show up as throughput. That is what P1b is
+for.
+
+Two implementation notes worth keeping: the GGUF file must stay allocated
+(it *is* the weights — freeing it after load is a use-after-free that only
+shows up tens of tokens later), and a per-row block layout only works when the
+row width divides the quant block; Qwen2.5-0.5B uses Q5_0/Q8_0 for its
+896-wide tensors and Q6_K only for the 4864-wide FFN, so every row aligns.
+
+### P1b — SIMD integer dots (next)
+
+Replace the scalar inner loops with NEON `vdotq_s32` (ARMv8.2 dot product),
+which every Apple-silicon core has: Q8_0 first (the output head), then Q5_0
+(the bulk of the projections), then Q6_K/Q4_K with their per-16/32 scales.
+Keep the scalar versions as the reference and the fallback, and use the same
+logits test to accept the vector path.
+
+*Buys:* 2–4× decode; the compute-bound dots become memory-bound again, where
+468 MB per token is cheap. *Accept:* identical top-1 and cosine ≥ 0.9999
+against the scalar path.
 
 ### P2 — batched prefill
 
