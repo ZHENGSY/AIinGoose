@@ -1,0 +1,7 @@
+.DS_Store
+.goose/
+*.tmp
+tests/tensor_test
+tests/ffi_host
+tests/ffi_test
+examples/tensor_demo
