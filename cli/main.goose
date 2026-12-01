@@ -16,6 +16,7 @@ import os;
 import tensor from "../tensor";
 import engine from "../engine";
 import facilities from "../facilities";
+import gguf from "../gguf";
 
 struct Options {
     max_tokens:  i64,
@@ -23,8 +24,12 @@ struct Options {
     top_k:       i64,
     seed:        u64,   // weights
     sample_seed: u64,   // sampling
+    ctx:         i64,   // 0 = the checkpoint's own window
     ids:         bool,
+    raw:         bool,
     help:        bool,
+    model:       u8[4096],   // a fixed path buffer: one growable per struct
+    model_len:   i64,
     prompt:      u8[>..],   // the one resizable, so it goes last
 }
 
@@ -49,6 +54,9 @@ fn usage() {
     print("  --seed N            weight seed; the same seed is the same model (default 7)");
     print("  --sample-seed N     sampling seed; the same value repeats a run (default 42)");
     print("  --ids               print sampled ids instead of escaped bytes");
+    print("  --model PATH        run a Qwen2 GGUF checkpoint instead of the demo model");
+    print("  --ctx N             cap the GGUF context window (default: the model's)");
+    print("  --raw               feed --prompt verbatim, without the chat template");
     print("  --help              this text");
 }
 
@@ -62,6 +70,10 @@ fn bad(what: u8[:]) -> i64 {
 fn main() {
     var o = options();
     if o.help { usage(); return; }
+    if o.model_len > 0 {
+        exit(run_model(o.model[0..o.model_len], o.prompt[..], o.max_tokens,
+            o.temperature, o.top_k, o.ctx, o.sample_seed, o.ids, o.raw));
+    }
 
     let cfg = demo_config();
     var m = engine::init(cfg, o.seed);
@@ -106,12 +118,118 @@ fn main() {
     }
 }
 
+// --- GGUF checkpoint --------------------------------------------------------
+
+// Run a real checkpoint: load, prefill, and decode, reporting the timings that
+// make the numbers comparable (load, prefill, TTFT, decode).
+fn run_model(path: const u8[:], prompt: const u8[:], max_tokens: i64,
+        temperature: f32, top_k: i64, ctx: i64, sample_seed: u64,
+        ids: bool, raw: bool) -> i64 {
+    let t0 = clock_ns();
+    var m = gguf::load(path, ctx);
+    let t1 = clock_ns();
+    let cfg = m.cfg;
+
+    // Qwen2.5's chat template: the model was tuned on these control tokens, so
+    // an instruction is wrapped even for a one-line prompt.
+    var text: u8[>..] = [];
+    if raw {
+        text.append(prompt);
+    } else {
+        text.append("<|im_start|>user\n");
+        text.append(prompt);
+        text.append("<|im_end|>\n<|im_start|>assistant\n");
+    }
+    let input = gguf::encode(text[..]);
+
+    var logits: f32[>..] = [];
+    logits.resize(cfg.n_vocab, 0.0);
+
+    let t2 = clock_ns();
+    for i in input.len { gguf::forward_into(m, input[i], logits[..]); }
+    let t3 = clock_ns();
+
+    var r = rng { s: sample_seed };
+    var out: u8[>..]  = [];
+    var got: i64[>..] = [];
+    var gen: i64      = 0;
+    var tfirst = t2;
+    while gen < max_tokens && m.pos < m.ctx {
+        let tok = engine::sample(logits[..], temperature, top_k, r);
+        if tok == cfg.eos { break; }
+        if gen == 0 { tfirst = clock_ns(); }
+        gguf::append_token(tok, out);
+        got.push(tok);
+        gen += 1;
+        if gen >= max_tokens { break; }
+        gguf::forward_into(m, tok, logits[..]);
+    }
+    let t4 = clock_ns();
+
+    print("model    ", path);
+    print("config   vocab=", cfg.n_vocab, " embd=", cfg.n_embd,
+        " head=", cfg.n_head, " kv=", cfg.n_head_kv,
+        " layer=", cfg.n_layer, " ff=", cfg.n_ff,
+        " ctx=", m.ctx, " eos=", cfg.eos);
+    print("hardware ", host_description());
+
+    var sb: u8[>..] = [];
+    let load_s: f64 = t1 - t0;
+    format_flt(sb, load_s / 1000000000.0, 2);
+    print("load     ", sb[..], " s");
+
+    var pe: u8[>..] = [];
+    append_escaped(pe, prompt);
+    print("prompt   \"", pe[..], "\"  ", input.len, " tokens");
+
+    var mb: u8[>..] = [];
+    let pre_ms: f64 = t3 - t2;
+    format_flt(mb, pre_ms / 1000000.0, 1);
+    print("prefill  ", input.len, " tokens  ", mb[..], " ms");
+
+    var tb: u8[>..] = [];
+    let ttft_ms: f64 = tfirst - t2;
+    format_flt(tb, ttft_ms / 1000000.0, 1);
+    print("ttft     ", tb[..], " ms");
+
+    var db: u8[>..] = [];
+    let dec_ns: f64 = t4 - tfirst;
+    if gen > 1 && dec_ns > 0.0 {
+        let rate: f64 = gen - 1;
+        format_flt(db, rate / (dec_ns / 1000000000.0), 1);
+    } else {
+        db.append("0");
+    }
+    print("decode   ", gen, " tokens  ", db[..], " tok/s  position=", m.pos, "/", m.ctx);
+
+    if ids {
+        var line: u8[>..] = [];
+        for i in got.len {
+            if i > 0 { line.push(' '); }
+            format_int(line, got[i], 10, 0, ' ');
+        }
+        print("ids      ", line[..]);
+    } else {
+        print("output   \"", out[..], "\"");
+    }
+    return 0;
+}
+
+// The one line of context a timing needs to mean anything: the CPU and the
+// compiler flags are the two facts a tok/s number cannot be compared without.
+fn host_description() -> u8[>..] {
+    var out: u8[>..] = [];
+    out.append("apple-silicon, f32 weights, C matvec/attention (-O3 -ffast-math), 1 thread");
+    return out;
+}
+
 // --- options ----------------------------------------------------------------
 
 fn options() -> Options {
     var o = Options {
         max_tokens: 16, temperature: 0.8, top_k: 40, seed: 7, sample_seed: 42,
-        ids:        false, help: false, prompt: [],
+        ctx:        0, ids: false, raw: false, help: false,
+        model:      [0; 4096], model_len: 0, prompt: [],
     };
     o.prompt.append("hello goose");
 
@@ -151,6 +269,22 @@ fn options() -> Options {
             o.sample_seed = v;
         } else if a == "--ids" {
             o.ids = true;
+        } else if a == "--raw" {
+            o.raw = true;
+        } else if a == "--model" && has_next {
+            i += 1;
+            let p = argv[i];
+            if p.len >= 4096 { exit(bad("--model path is too long")); }
+            o.model_len = 0;
+            for k in p.len {
+                o.model[o.model_len] = p[k];
+                o.model_len += 1;
+            }
+        } else if a == "--ctx" && has_next {
+            i += 1;
+            let v, ok = parse_int(argv[i]);
+            if !ok || v < 0 { exit(bad("--ctx needs a non-negative integer")); }
+            o.ctx = v;
         } else if a == "--help" || a == "-h" {
             o.help = true;
         } else {

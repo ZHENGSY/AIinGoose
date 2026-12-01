@@ -16,11 +16,22 @@ echo "== typecheck =="
 "$GOOSE" check tensor/tensor.goose || fail "tensor/tensor.goose"
 "$GOOSE" check engine/engine.goose || fail "engine/engine.goose"
 "$GOOSE" check facilities/facilities.goose || fail "facilities/facilities.goose"
+"$GOOSE" check gguf/gguf.goose || fail "gguf/gguf.goose"
 
 echo "== unit tests =="
 "$GOOSE" run tests/tensor_test.goose || fail "tests/tensor_test.goose"
 "$GOOSE" run tests/engine_test.goose || fail "tests/engine_test.goose"
 "$GOOSE" run tests/facilities_test.goose || fail "tests/facilities_test.goose"
+
+# The GGUF path needs a real checkpoint. Name one with AIGOOSE_MODEL, or leave
+# the default cache location from the README; without either, this is skipped.
+MODEL=${AIGOOSE_MODEL:-"$HOME/.cache/aigoose-models/qwen2.5-0.5b-instruct-q4_k_m.gguf"}
+if [ -f "$MODEL" ]; then
+    echo "== gguf (Qwen2 checkpoint) =="
+    "$GOOSE" run tests/gguf_test.goose -- "$MODEL" || fail "tests/gguf_test.goose"
+else
+    echo "skip gguf tests (no checkpoint; set AIGOOSE_MODEL)"
+fi
 
 echo "== example =="
 "$GOOSE" run examples/tensor_demo.goose >/dev/null || fail "examples/tensor_demo.goose"

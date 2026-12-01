@@ -1,0 +1,5 @@
+// The gguf package's native part: the GGUF reader and dequantiser in src/.
+// One C file, compiled with the package and linked into any program that
+// imports gguf. The Goose side calls it through the extern fns in capi.goose.
+c_sources = ["src/gguf.c"];
+c_flags_cc = ["-O3", "-ffast-math"];

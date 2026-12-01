@@ -1,0 +1,68 @@
+// gguf/capi.goose -- the C seam of the GGUF layer.
+//
+// The C part (src/gguf.c) parses a GGUF file, dequantises every tensor once
+// into one f32 weight buffer, and tokenises with the model's own BPE
+// vocabulary. Goose never sees a pointer: a weight is addressed by its element
+// offset in that buffer, which is what the two lookup functions return.
+//
+// Roles:
+//   global  0 token embedding, 1 final norm, 2 output head, 3 output bias
+//   layer   0 attn norm, 1 wq, 2 bq, 3 wk, 4 bk, 5 wv, 6 bv,
+//           7 wo, 8 ffn norm, 9 gate, 10 up, 11 down
+
+namespace gguf;
+
+import std;
+
+// Field order is the C struct's; keep the two in step.
+struct Config {
+    n_vocab:   i64,
+    n_embd:    i64,
+    n_head:    i64,
+    n_head_kv: i64,
+    n_layer:   i64,
+    n_ff:      i64,
+    n_ctx:     i64,
+    head_dim:  i64,
+    kv_dim:    i64,
+    eps:       f32,
+    rope_base: f32,
+    eos:       i64,
+    bos:       i64,
+    add_bos:   i64,
+}
+
+fn fail(what: u8[:]) {
+    abort(str("gguf: ", what));
+}
+
+extern fn aig_gguf_open(path: const u8[:]) -> i64;
+extern fn aig_gguf_close() -> i64;
+extern fn aig_gguf_config(out: Config&) -> i64;
+extern fn aig_gguf_global(role: i64) -> i64;
+extern fn aig_gguf_layer(layer: i64, role: i64) -> i64;
+extern fn aig_gguf_linear(woff: i64, bwoff: i64, rows: i64, cols: i64,
+    x: const f32[:], dst: f32[:]) -> i64;
+extern fn aig_gguf_copy(woff: i64, dst: f32[:]) -> i64;
+extern fn aig_gguf_embed(woff: i64, cols: i64, token: i64, dst: f32[:]) -> i64;
+extern fn aig_gguf_dots(q: const f32[:], k: const f32[:], rows: i64, dst: f32[:]) -> i64;
+extern fn aig_gguf_accum(scores: const f32[:], v: const f32[:], rows: i64, dst: f32[:]) -> i64;
+extern fn aig_gguf_tokenize(text: const u8[:], out: i64[:]) -> i64;
+extern fn aig_gguf_piece(id: i64, out: u8[:]) -> i64;
+extern fn aig_gguf_error(out: u8[:]) -> i64;
+extern fn aig_gguf_save_f32(path: const u8[:], data: const f32[:]) -> i64;
+
+// Write a logits vector raw, for tests that compare against a reference.
+fn save_f32(path: const u8[:], data: const f32[:]) -> i64 {
+    return aig_gguf_save_f32(path, data);
+}
+
+// The last error message, as a string, for a failure report.
+fn last_error() -> u8[>..] {
+    var buf: u8[>..] = [];
+    buf.resize(512, 0);
+    var n = aig_gguf_error(buf[..]);
+    if n < 0 { n = 0; }
+    buf.resize(n, 0);
+    return buf;
+}

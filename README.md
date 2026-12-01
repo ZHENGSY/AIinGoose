@@ -9,11 +9,12 @@ The repository is a stack of four layers:
 | tensor library for computing | [`tensor/`](tensor) | **done** |
 | inference engine | [`engine/`](engine) | **done** |
 | facilities for using the engine (tokenizer, generation) | [`facilities/`](facilities) | **done** |
+| GGUF checkpoint loader and Qwen2 forward | [`gguf/`](gguf) | **done** |
 | CLI / TUI | [`cli/`](cli) | **done** |
 
 ## Status
 
-All four layers are in place on Goose v2026.4:
+All five layers are in place on Goose v2026.4:
 
 - **Tensor** — 53 unit checks pass, and a C host drives the exported kernel API
   through zero-copy slices.
@@ -22,13 +23,18 @@ All four layers are in place on Goose v2026.4:
   sampling; 32 unit checks pass.
 - **Facilities** — a byte-level tokenizer and a prompt-to-bytes generation
   loop; 14 unit checks pass.
+- **GGUF** — a real checkpoint runs end to end: GGUF v3 parsing, on-load
+  dequantisation of Q4_K / Q6_K / Q5_0 / Q8_0 / F16 / F32 tensors, the model's
+  own byte-level BPE vocabulary, and a Qwen2 forward pass with grouped-query
+  attention, NeoX RoPE and Q/K/V biases; 11 checks pass against
+  `Qwen2.5-0.5B-Instruct` Q4_K_M.
 - **CLI / TUI** — `cli/main.goose` is a prompt-in, tokens-out command with
   flags; `cli/chat.goose` is a terminal chat screen on
   [goose-tui](https://github.com/ZHENGSY/goose-tui) with a headless dump mode.
 
-Weights are fabricated from a seed rather than read from a checkpoint: weight
-file I/O is still ahead, and a deterministic synthetic model makes every
-decoding step testable without a large download.
+The engine's own `Model` still fabricates weights from a seed, which keeps every
+decoding step testable without a download. The GGUF layer is the path to a real
+checkpoint and runs behind the same CLI.
 
 ## Requirements
 
@@ -55,6 +61,12 @@ engine/engine.goose   package entry point
 facilities/tokenizer.goose  byte-level text <-> token ids
 facilities/generate.goose   prompt prefill and the sampling decode loop
 facilities/facilities.goose package entry point
+gguf/gguf.goose       package entry point
+gguf/capi.goose       Config and the extern fns to the C seam
+gguf/model.goose      QwenModel: load, norm copies, KV arena, reset
+gguf/forward.goose    one token through a Qwen2 checkpoint
+gguf/tokenizer.goose  the checkpoint's byte-level BPE vocabulary
+gguf/src/gguf.c       GGUF parsing, dequantisation, BPE, C matvec/attention
 cli/main.goose        the text CLI: flags, generation, escaped output
 cli/chat.goose        a terminal UI over the same engine (goose-tui)
 tests/                tensor, engine and facilities checks + a C-host FFI test
@@ -147,6 +159,86 @@ recent `n_ctx` bytes; a model already at the end of its window generates
 nothing. The model is used from its current position, so `engine::reset` starts
 a fresh response and leaving it alone continues a conversation.
 
+## GGUF checkpoint
+
+`gguf/` runs a real checkpoint. The checkpoint is Qwen2.5-0.5B-Instruct
+(`qwen2.5-0.5b-instruct-q4_k_m.gguf`, 468 MB, from
+`Qwen/Qwen2.5-0.5B-Instruct-GGUF`); the same architecture covers the larger
+Qwen2.5 GGUFs.
+
+**Where the weights go.** Put the file anywhere and name it with `--model`
+or `AIGOOSE_MODEL`. The tests also look in
+`~/.cache/aigoose-models/qwen2.5-0.5b-instruct-q4_k_m.gguf`.
+
+**The C seam.** `gguf/src/gguf.c` is one sidecar file, compiled into any
+program that imports the package. It parses the GGUF header, metadata and
+tensor table; dequantises every tensor once into one contiguous f32 buffer; and
+implements the model's byte-level BPE vocabulary. Goose never holds a pointer:
+a matrix is addressed by its element offset in that buffer. The projection
+matvec and the two attention dot loops are C for speed; the transformer itself
+— RMSNorm, RoPE, grouped-query attention, residuals, sampling — is Goose code
+over the tensor layer's kernels.
+
+**Memory.** The 630 M parameters become 2.5 GB of f32 weights at load, plus a
+50 MB KV cache at a 2048-token window. Loading takes about a second.
+
+```sh
+goose run cli/main.goose -- \
+  --model ~/.cache/aigoose-models/qwen2.5-0.5b-instruct-q4_k_m.gguf \
+  --prompt "Name three primary colors." --max-tokens 32 --temperature 0
+```
+
+The CLI wraps the prompt in the Qwen2.5 chat template
+(`<|im_start|>user ... <|im_end|><|im_start|>assistant`) unless `--raw` is
+given, prints the sampled text, and reports load, prefill, TTFT and decode
+throughput with the hardware and compiler flags. `--ctx` caps the window;
+the default is the checkpoint's own 32 K, which costs 805 MB of KV cache.
+
+**Correctness.** Tokenisation matches `llama-tokenize` id for id, both for
+plain text and for the chat template:
+
+```
+675 -> 'Name'   2326 -> ' three'   6028 -> ' primary'   7987 -> ' colors'   13 -> '.'
+```
+
+For the 13-token chat prompt, the last-position logits were compared with
+llama.cpp (CPU, same Q4_K_M file, reference dumped with the llama.cpp library):
+
+| metric | value |
+|---|---|
+| cosine similarity | 0.99946 |
+| top-1 id | identical (19641) |
+| top-10 overlap | 10 / 10 |
+| max absolute error | 0.60 (logits range about 20) |
+| KL(reference ‖ ours) | 0.0065 |
+
+The residual difference is expected: llama.cpp quantises activations to Q8_K
+for its quantised dot products, while this engine dequantises the weights and
+multiplies in f32. The two agree on the top token; near-ties (for example
+`blue` vs `yellow` after "primary colors are red,") can order differently.
+
+**Performance.** Qwen2.5-0.5B-Instruct Q4_K_M, Apple M3 Pro, single thread,
+f32 weights, C matvec/attention compiled with `-O3 -ffast-math`, 2048-token
+window:
+
+| prompt | prefill | TTFT | decode | TPOT |
+|---|---|---|---|---|
+| 128 | 17.9 tok/s | 7.1 s | 21.4 tok/s | 46.7 ms |
+| 512 | 20.3 tok/s | 25.2 s | 19.6 tok/s | 51.1 ms |
+| 1024 | 20.0 tok/s | 51.2 s | 18.9 tok/s | 52.9 ms |
+
+Decode speed is flat in the context length because attention's extra work is
+small next to streaming 2.5 GB of weights per token. Prefill is one token at a
+time — there is no batched prompt processing — so TTFT is prompt length times
+about 50 ms. For reference, llama.cpp with Metal on the same machine reports
+about 180 tok/s generation for this file; the gap is the f32 weight store, the
+single thread, and the absence of quantised dot products.
+
+```sh
+goose run tests/gguf_test.goose -- MODEL.gguf    # 11 correctness checks
+goose run tests/gguf_bench.goose -- MODEL.gguf   # the table above
+```
+
 ## CLI and TUI
 
 `cli/main.goose` is the whole stack behind one command. It builds a tiny
@@ -179,8 +271,8 @@ goose run cli/chat.goose -- --keys "hi\r" --dump      # the frame after one turn
 ```
 
 The transcript escapes non-printable bytes for the same reason the CLI does:
-the weights come from a seed, so a reply is byte noise until a checkpoint
-loader exists.
+the TUI still runs the seed model, so a reply is byte noise there; the GGUF
+checkpoint path is in `cli/main.goose`.
 
 ## API at a glance
 
@@ -248,20 +340,36 @@ var r = rng { s: 42 };
 let n = facilities::generate(m, "hello", facilities::default_gen(), r, out);
 ```
 
+The GGUF layer:
+
+```goose
+gguf::Config { n_vocab, n_embd, n_head, n_head_kv, n_layer, n_ff, n_ctx,
+               head_dim, kv_dim, eps, rope_base, eos, bos, add_bos }
+gguf::load(path, ctx)             gguf::reset(m)
+gguf::QwenModel                   gguf::encode(text)   gguf::decode(ids, out)
+gguf::forward_into(m, token, logits)   gguf::append_token(id, out)
+```
+
 ## Run it
 
 ```sh
 goose check tensor/tensor.goose          # typecheck the tensor package
 goose check engine/engine.goose          # typecheck the engine package
 goose check facilities/facilities.goose  # typecheck the facilities package
+goose check gguf/gguf.goose              # typecheck the GGUF package
 goose run tests/tensor_test.goose        # 53 tensor checks
 goose run tests/engine_test.goose        # 32 engine checks
 goose run tests/facilities_test.goose    # 14 facilities checks
+goose run tests/gguf_test.goose -- MODEL.gguf    # 11 checkpoint checks
 goose run examples/tensor_demo.goose     # a miniature transformer step
 goose run cli/main.goose -- --prompt hi  # one generation, escaped
+goose run cli/main.goose -- --model MODEL.gguf --prompt hi --temperature 0
 goose run cli/chat.goose -- --dump       # one TUI frame, no terminal
 sh tests/ffi_test.sh                     # C host -> zero-copy Goose kernels
 sh tests/run.sh                          # all of the above
+
+# the checkpoint tests run only when a model is present
+AIGOOSE_MODEL=/path/to/model.gguf sh tests/run.sh
 ```
 
 Using the packages from a checkout:
@@ -290,12 +398,14 @@ while m.pos < cfg.n_ctx {
 
 1. **Tensor** — done. Next: strided views, batched matmul, FP16 storage with
    FP32 accumulation, a C/NEON/AVX kernel backend behind the same seam.
-2. **Engine** — done. Next: weight loading from a checkpoint, grouped-query
-   attention, RoPE, batched prefill.
-3. **Facilities** — done (byte tokenizer, generation). Next: a BPE tokenizer
-   with a vocabulary file, chat templates, model files.
-4. **CLI / TUI** — done. Next: a checkpoint loader behind the CLI flags,
-   streaming output in the TUI, and a real vocabulary so the bytes are text.
+2. **Engine** — done. Next: batched prefill and a checkpoint loader that
+   replaces the seed weights in place.
+3. **Facilities** — done (byte tokenizer, generation). Next: one tokenizer
+   interface shared by the byte and BPE implementations.
+4. **GGUF** — done for Qwen2 on Q4_K_M / Q6_K / Q5_0 / Q8_0 / F16 / F32. Next:
+   more architectures (Llama, Gemma), the remaining K-quants, and quantised
+   dot products that keep the weights compressed in memory.
+5. **CLI / TUI** — done. Next: streaming output and the GGUF path in the TUI.
 
 ## License
 
