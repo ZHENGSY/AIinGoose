@@ -8,12 +8,12 @@ The repository is a stack of four layers:
 |---|---|---|
 | tensor library for computing | [`tensor/`](tensor) | **done** |
 | inference engine | [`engine/`](engine) | **done** |
-| facilities for using the engine (tokenizer, generation) | [`facilities/`](facilities) | **this pass** |
-| CLI / TUI | `cli/` | planned |
+| facilities for using the engine (tokenizer, generation) | [`facilities/`](facilities) | **done** |
+| CLI / TUI | [`cli/`](cli) | **done** |
 
 ## Status
 
-Three layers are in place on Goose v2026.4:
+All four layers are in place on Goose v2026.4:
 
 - **Tensor** — 53 unit checks pass, and a C host drives the exported kernel API
   through zero-copy slices.
@@ -22,6 +22,9 @@ Three layers are in place on Goose v2026.4:
   sampling; 32 unit checks pass.
 - **Facilities** — a byte-level tokenizer and a prompt-to-bytes generation
   loop; 14 unit checks pass.
+- **CLI / TUI** — `cli/main.goose` is a prompt-in, tokens-out command with
+  flags; `cli/chat.goose` is a terminal chat screen on
+  [goose-tui](https://github.com/ZHENGSY/goose-tui) with a headless dump mode.
 
 Weights are fabricated from a seed rather than read from a checkpoint: weight
 file I/O is still ahead, and a deterministic synthetic model makes every
@@ -31,6 +34,8 @@ decoding step testable without a large download.
 
 - [Goose](https://github.com/aardappel/goose/releases) v2026.4 or later on `PATH`.
 - A C compiler (`cc`, `clang` or `gcc`) for `tests/ffi_test.sh` and `goose build`.
+- Network access once, for the TUI: `goose` fetches
+  [goose-tui](https://github.com/ZHENGSY/goose-tui) into `GOOSE_HOME`.
 
 ## Layout
 
@@ -50,6 +55,8 @@ engine/engine.goose   package entry point
 facilities/tokenizer.goose  byte-level text <-> token ids
 facilities/generate.goose   prompt prefill and the sampling decode loop
 facilities/facilities.goose package entry point
+cli/main.goose        the text CLI: flags, generation, escaped output
+cli/chat.goose        a terminal UI over the same engine (goose-tui)
 tests/                tensor, engine and facilities checks + a C-host FFI test
 examples/tensor_demo.goose
 ```
@@ -140,6 +147,41 @@ recent `n_ctx` bytes; a model already at the end of its window generates
 nothing. The model is used from its current position, so `engine::reset` starts
 a fresh response and leaving it alone continues a conversation.
 
+## CLI and TUI
+
+`cli/main.goose` is the whole stack behind one command. It builds a tiny
+byte-vocabulary model from `--seed`, generates from `--prompt`, and prints the
+accounting with the bytes escaped:
+
+```sh
+goose run cli/main.goose -- --prompt "hello" --max-tokens 8 --seed 7
+# model    tiny byte transformer  vocab=256 embd=32 head=4 layer=2 ctx=128
+# weights  seed=7  sampling seed=42  temperature=0.80  top_k=40
+# prompt   "hello"
+# tokens   8  position=13/128
+# output   "\xc3,JN\x06\xe4?\xf1"
+```
+
+`--ids` prints the sampled ids instead of the bytes, `--temperature 0` is
+greedy, and `--sample-seed` pins the sampling as tightly as `--seed` pins the
+weights: the same flags give a byte-identical run.
+
+`cli/chat.goose` puts the same engine behind a terminal: a prompt field, a
+scrolling transcript, and a status line with the context position. Enter sends
+a turn, Esc quits, and the model keeps its context until the window fills. The
+screen is built on [goose-tui](https://github.com/ZHENGSY/goose-tui); without a
+terminal, or with `--dump`, it prints one frame as text instead, which is how
+the suite tests it:
+
+```sh
+goose run cli/chat.goose                              # interactive
+goose run cli/chat.goose -- --keys "hi\r" --dump      # the frame after one turn
+```
+
+The transcript escapes non-printable bytes for the same reason the CLI does:
+the weights come from a seed, so a reply is byte noise until a checkpoint
+loader exists.
+
 ## API at a glance
 
 ```goose
@@ -216,6 +258,8 @@ goose run tests/tensor_test.goose        # 53 tensor checks
 goose run tests/engine_test.goose        # 32 engine checks
 goose run tests/facilities_test.goose    # 14 facilities checks
 goose run examples/tensor_demo.goose     # a miniature transformer step
+goose run cli/main.goose -- --prompt hi  # one generation, escaped
+goose run cli/chat.goose -- --dump       # one TUI frame, no terminal
 sh tests/ffi_test.sh                     # C host -> zero-copy Goose kernels
 sh tests/run.sh                          # all of the above
 ```
@@ -250,8 +294,8 @@ while m.pos < cfg.n_ctx {
    attention, RoPE, batched prefill.
 3. **Facilities** — done (byte tokenizer, generation). Next: a BPE tokenizer
    with a vocabulary file, chat templates, model files.
-4. **CLI / TUI** — a runnable CLI first, then a TUI built on
-   [goose-tui](https://github.com/ZHENGSY/goose-tui).
+4. **CLI / TUI** — done. Next: a checkpoint loader behind the CLI flags,
+   streaming output in the TUI, and a real vocabulary so the bytes are text.
 
 ## License
 

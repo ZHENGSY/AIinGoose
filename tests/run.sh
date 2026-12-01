@@ -26,5 +26,36 @@ echo "== example =="
 "$GOOSE" run examples/tensor_demo.goose >/dev/null || fail "examples/tensor_demo.goose"
 echo "ok   tensor_demo"
 
+echo "== cli =="
+"$GOOSE" check cli/main.goose || fail "cli/main.goose"
+
+tmp="${TMPDIR:-/tmp}/aigoose_run.$$"
+tmp2="${TMPDIR:-/tmp}/aigoose_run2.$$"
+trap 'rm -f "$tmp" "$tmp2"' EXIT
+
+"$GOOSE" run cli/main.goose -- --prompt hi --max-tokens 4 --ids >"$tmp" \
+    || fail "cli/main.goose run"
+grep -q "tokens   4" "$tmp" || fail "cli/main.goose did not generate 4 tokens"
+grep -q "^ids      " "$tmp" || fail "cli/main.goose did not print ids"
+echo "ok   cli/main.goose"
+
+# The same model and seeds must repeat, or a run is not reproducible.
+"$GOOSE" run cli/main.goose -- --prompt hi --max-tokens 4 --ids >"$tmp2" \
+    || fail "cli/main.goose second run"
+cmp -s "$tmp" "$tmp2" || fail "cli/main.goose is not deterministic"
+echo "ok   cli/main.goose deterministic"
+
+# The TUI is a separate program over the goose-tui package. When that package
+# cannot be fetched (offline), the CLI above is still fully tested.
+if "$GOOSE" check cli/chat.goose >/dev/null 2>&1; then
+    "$GOOSE" run cli/chat.goose -- --keys 'hi\r' --dump >"$tmp" \
+        || fail "cli/chat.goose --dump"
+    grep -q "you> hi" "$tmp" || fail "cli/chat.goose did not echo the prompt"
+    grep -q "bot> " "$tmp" || fail "cli/chat.goose did not show a reply"
+    echo "ok   cli/chat.goose --dump"
+else
+    echo "skip cli/chat.goose (goose-tui is not available)"
+fi
+
 echo "== C host / FFI =="
 GOOSE="$GOOSE" sh tests/ffi_test.sh || fail "tests/ffi_test.sh"
