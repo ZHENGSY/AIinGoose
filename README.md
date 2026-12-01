@@ -7,23 +7,25 @@ The repository is a stack of four layers:
 | layer | directory | status |
 |---|---|---|
 | tensor library for computing | [`tensor/`](tensor) | **done** |
-| inference engine | [`engine/`](engine) | **this pass** |
-| facilities for using the engine (tokenizer, sampling, model I/O) | `facilities/` | planned |
+| inference engine | [`engine/`](engine) | **done** |
+| facilities for using the engine (tokenizer, generation) | [`facilities/`](facilities) | **this pass** |
 | CLI / TUI | `cli/` | planned |
 
 ## Status
 
-Two layers are in place on Goose v2026.4:
+Three layers are in place on Goose v2026.4:
 
 - **Tensor** — 53 unit checks pass, and a C host drives the exported kernel API
   through zero-copy slices.
 - **Engine** — a decoder-only transformer forward pass over a KV cache,
   deterministic weight initialisation, and greedy / temperature / top-k
   sampling; 32 unit checks pass.
+- **Facilities** — a byte-level tokenizer and a prompt-to-bytes generation
+  loop; 14 unit checks pass.
 
 Weights are fabricated from a seed rather than read from a checkpoint: weight
-file I/O belongs to the facilities layer, and a deterministic synthetic model
-makes every decoding step testable without a large download.
+file I/O is still ahead, and a deterministic synthetic model makes every
+decoding step testable without a large download.
 
 ## Requirements
 
@@ -45,7 +47,10 @@ engine/model.goose    Model value, deterministic weight init, reset
 engine/forward.goose  single-token transformer forward pass
 engine/sample.goose   greedy and temperature / top-k sampling
 engine/engine.goose   package entry point
-tests/                tensor and engine unit checks + a C-host FFI test
+facilities/tokenizer.goose  byte-level text <-> token ids
+facilities/generate.goose   prompt prefill and the sampling decode loop
+facilities/facilities.goose package entry point
+tests/                tensor, engine and facilities checks + a C-host FFI test
 examples/tensor_demo.goose
 ```
 
@@ -116,6 +121,25 @@ on. Reading real checkpoints is the facilities layer's job.
 top-k mask, exponentiates relative to the maximum logit so a large value cannot
 overflow, and draws with the caller's `rng` — stateless apart from that seed.
 
+## Facilities
+
+The layer that makes the engine usable without hand-wiring buffers.
+
+**Byte tokenizer.** `facilities::encode` maps each input byte to one id and
+`facilities::decode` maps ids back, skipping ids above 255. It needs no
+vocabulary file, round-trips any input, and matches the 256-byte vocabulary a
+byte-level model uses. A learned BPE tokenizer replaces it behind the same
+signatures once model files are loaded.
+
+**One-call generation.** `facilities::generate(m, prompt, gc, rng, out)`
+tokenizes the prompt, prefills it through the engine, then samples and feeds
+back one token at a time until `max_tokens`, an `eos` id, or a full context
+window. The output is appended to a caller-owned `u8[>..]`, so a UI can
+regenerate into the same builder. A prompt longer than the window keeps its most
+recent `n_ctx` bytes; a model already at the end of its window generates
+nothing. The model is used from its current position, so `engine::reset` starts
+a fresh response and leaving it alone continues a conversation.
+
 ## API at a glance
 
 ```goose
@@ -162,16 +186,38 @@ engine::forward_into(m, token, logits)   engine::forward(m, token)
 engine::greedy(logits)            engine::sample(logits, temperature, top_k, rng)
 ```
 
+The facilities:
+
+```goose
+facilities::GenConfig { max_tokens, temperature, top_k, eos }
+facilities::default_gen()
+facilities::vocab_size()          facilities::encode(text, ids)
+facilities::decode(ids, out)      facilities::append_token(id, out)
+facilities::generate(m, prompt, gc, rng, out)
+```
+
+A complete generation call:
+
+```goose
+var cfg = engine::default_config();
+var m   = engine::init(cfg, 1234);
+var out: u8[>..] = [];
+var r = rng { s: 42 };
+let n = facilities::generate(m, "hello", facilities::default_gen(), r, out);
+```
+
 ## Run it
 
 ```sh
-goose check tensor/tensor.goose        # typecheck the tensor package
-goose check engine/engine.goose        # typecheck the engine package
-goose run tests/tensor_test.goose      # 53 tensor checks
-goose run tests/engine_test.goose      # 32 engine checks
-goose run examples/tensor_demo.goose   # a miniature transformer step
-sh tests/ffi_test.sh                   # C host -> zero-copy Goose kernels
-sh tests/run.sh                        # all of the above
+goose check tensor/tensor.goose          # typecheck the tensor package
+goose check engine/engine.goose          # typecheck the engine package
+goose check facilities/facilities.goose  # typecheck the facilities package
+goose run tests/tensor_test.goose        # 53 tensor checks
+goose run tests/engine_test.goose        # 32 engine checks
+goose run tests/facilities_test.goose    # 14 facilities checks
+goose run examples/tensor_demo.goose     # a miniature transformer step
+sh tests/ffi_test.sh                     # C host -> zero-copy Goose kernels
+sh tests/run.sh                          # all of the above
 ```
 
 Using the packages from a checkout:
@@ -179,9 +225,10 @@ Using the packages from a checkout:
 ```goose
 import tensor from "../AIinGoose/tensor";
 import engine from "../AIinGoose/engine";
+import facilities from "../AIinGoose/facilities";
 ```
 
-A minimal decoding loop:
+The same generation without the facilities layer, if you want the raw loop:
 
 ```goose
 var cfg = engine::default_config();
@@ -200,8 +247,9 @@ while m.pos < cfg.n_ctx {
 1. **Tensor** — done. Next: strided views, batched matmul, FP16 storage with
    FP32 accumulation, a C/NEON/AVX kernel backend behind the same seam.
 2. **Engine** — done. Next: weight loading from a checkpoint, grouped-query
-   attention, RoPE, BPE tokenization hooks, batched prefill.
-3. **Facilities** — tokenizer, chat templates, sampling policies, model files.
+   attention, RoPE, batched prefill.
+3. **Facilities** — done (byte tokenizer, generation). Next: a BPE tokenizer
+   with a vocabulary file, chat templates, model files.
 4. **CLI / TUI** — a runnable CLI first, then a TUI built on
    [goose-tui](https://github.com/ZHENGSY/goose-tui).
 
