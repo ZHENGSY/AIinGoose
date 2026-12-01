@@ -186,6 +186,26 @@ fn matmul(a: const Tensor&, b: const Tensor&) -> Tensor {
     return out;
 }
 
+// A weight matrix times one vector: dst (rows) = w (rows, cols) @ x (cols).
+// The one-token form of `linear`, without a bias.
+fn matvec_into(dst: Tensor&, w: const Tensor&, x: const Tensor&) {
+    if w.rank != 2 { fail("matvec: weight must be rank 2"); }
+    if x.rank != 1 { fail("matvec: input must be rank 1"); }
+    if w.shape[1] != x.shape[0] { fail("matvec: inner dimensions differ"); }
+    var dims: i64[1] = [w.shape[0]];
+    prepare(dst, dims);
+    matvec_into_raw(dst.data[..], w.data[..], x.data[..], w.shape[0]);
+}
+
+fn matvec(w: const Tensor&, x: const Tensor&) -> Tensor {
+    if w.rank != 2 { fail("matvec: weight must be rank 2"); }
+    if x.rank != 1 { fail("matvec: input must be rank 1"); }
+    if w.shape[1] != x.shape[0] { fail("matvec: inner dimensions differ"); }
+    var out = zeros([w.shape[0]]);
+    matvec_into(out, w, x);
+    return out;
+}
+
 // y = x @ w + b: the projection at the heart of every transformer block.
 fn linear_into(dst: Tensor&, x: const Tensor&, w: const Tensor&, b: const Tensor&) {
     matmul_into(dst, x, w);

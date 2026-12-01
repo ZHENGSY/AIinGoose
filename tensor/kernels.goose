@@ -324,3 +324,96 @@ simd fn rms_norm_rows_into_raw(dst: f32[:], a: const f32[:], cols: i64, eps: f32
         for j in cols { dst[base + j] = a[base + j] * inv; }
     }
 }
+
+// RMSNorm with a learned per-feature weight: `out = w * x / rms(x)`.
+// dst may alias a. The weight is shared by every row.
+simd fn rms_norm_weighted_rows_into_raw(dst: f32[:], a: const f32[:],
+        weight: const f32[:], cols: i64, eps: f32) {
+    if cols <= 0 || a.len % cols != 0 || dst.len != a.len || weight.len != cols {
+        kfail("rms_norm_weighted: shape mismatch");
+    }
+    for r in dst.len / cols {
+        let base = r * cols;
+        var ss: f32 = 0.0;
+        for j in cols {
+            let v = a[base + j];
+            ss += v * v;
+        }
+        let inv = 1.0 / sqrt(ss / cols + eps);
+        for j in cols { dst[base + j] = a[base + j] * inv * weight[j]; }
+    }
+}
+
+// --- transformers ------------------------------------------------------------
+
+// dst (rows) = w (rows, cols) @ x (cols), with cols = x.len.
+//
+// This is `matmul` with a single right-hand vector: one token through a
+// projection. Each output element is a contiguous dot product over a weight
+// row, so the weights are stored (out_features, in_features) row-major and
+// this loop reads memory exactly once in order.
+simd fn matvec_into_raw(dst: f32[:], w: const f32[:], x: const f32[:], rows: i64) {
+    let cols = x.len;
+    if rows <= 0 || cols <= 0 || dst.len != rows || w.len != rows * cols {
+        kfail("matvec: shape mismatch");
+    }
+    for r in rows {
+        let base = r * cols;
+        var s: f32 = 0.0;
+        for j in cols { s += w[base + j] * x[j]; }
+        dst[r] = s;
+    }
+}
+
+// dot(a[ai .. ai+n], b[bi .. bi+n]) without slicing. Used to read one head's
+// query and one cached key at different strides in the same buffer.
+simd fn dot_strided_raw(a: const f32[:], ai: i64, b: const f32[:], bi: i64, n: i64) -> f32 {
+    if ai < 0 || bi < 0 || n < 0 || ai + n > a.len || bi + n > b.len {
+        kfail("dot_strided: out of range");
+    }
+    var s: f32 = 0.0;
+    for j in n { s += a[ai + j] * b[bi + j]; }
+    return s;
+}
+
+// dst[di .. di+n] += s * src[si .. si+n]. The attention value accumulation.
+simd fn axpy_strided_into_raw(dst: f32[:], di: i64, s: f32,
+        src: const f32[:], si: i64, n: i64) {
+    if di < 0 || si < 0 || n < 0 || di + n > dst.len || si + n > src.len {
+        kfail("axpy_strided: out of range");
+    }
+    for j in n { dst[di + j] += s * src[si + j]; }
+}
+
+// Softmax over one vector in place, numerically stable.
+simd fn softmax_in_place_raw(x: f32[:]) {
+    if x.len == 0 { kfail("softmax_in_place: empty vector"); }
+    var m = x[0];
+    for i in 1..x.len {
+        if x[i] > m { m = x[i]; }
+    }
+    var s: f32 = 0.0;
+    for i in x.len {
+        let e = exp(x[i] - m);
+        x[i] = e;
+        s += e;
+    }
+    if s == 0.0 { kfail("softmax_in_place: zero denominator"); }
+    for i in x.len { x[i] = x[i] / s; }
+}
+
+// dst += x, both the same length. The transformer residual.
+simd fn add_in_place_raw(dst: f32[:], x: const f32[:]) {
+    if dst.len != x.len { kfail("add_in_place: length mismatch"); }
+    for i in dst.len { dst[i] += x[i]; }
+}
+
+// dst = silu(a) * b: the SwiGLU gate. dst may alias a; each element is read
+// before it is written.
+simd fn silu_mul_into_raw(dst: f32[:], a: const f32[:], b: const f32[:]) {
+    if dst.len != a.len || a.len != b.len { kfail("silu_mul: length mismatch"); }
+    for i in dst.len {
+        let v = a[i];
+        dst[i] = (v / (1.0 + exp(-v))) * b[i];
+    }
+}

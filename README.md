@@ -6,16 +6,24 @@ The repository is a stack of four layers:
 
 | layer | directory | status |
 |---|---|---|
-| tensor library for computing | [`tensor/`](tensor) | **this pass** |
-| inference engine | `engine/` | planned |
+| tensor library for computing | [`tensor/`](tensor) | **done** |
+| inference engine | [`engine/`](engine) | **this pass** |
 | facilities for using the engine (tokenizer, sampling, model I/O) | `facilities/` | planned |
 | CLI / TUI | `cli/` | planned |
 
 ## Status
 
-First pass: the repository and the tensor foundation. On Goose v2026.4 the
-package typechecks, 50 unit checks pass, and a C host drives the exported kernel
-API through zero-copy slices.
+Two layers are in place on Goose v2026.4:
+
+- **Tensor** — 53 unit checks pass, and a C host drives the exported kernel API
+  through zero-copy slices.
+- **Engine** — a decoder-only transformer forward pass over a KV cache,
+  deterministic weight initialisation, and greedy / temperature / top-k
+  sampling; 32 unit checks pass.
+
+Weights are fabricated from a seed rather than read from a checkpoint: weight
+file I/O belongs to the facilities layer, and a deterministic synthetic model
+makes every decoding step testable without a large download.
 
 ## Requirements
 
@@ -27,11 +35,17 @@ API through zero-copy slices.
 ```
 tensor/core.goose     Tensor type, constructors, element access, reshape, printing
 tensor/kernels.goose  flat-slice `simd` kernels: the C / assembly seam
-tensor/ops.goose      arithmetic, matmul, linear, activations
+tensor/ops.goose      arithmetic, matmul, matvec, linear, activations
 tensor/reduce.goose   reductions, softmax, LayerNorm, RMSNorm
 tensor/capi.goose     `export fn` wrappers for a C / NumPy host
 tensor/tensor.goose   package entry point
-tests/                50 unit checks + a C-host FFI test
+engine/config.goose   ModelConfig and its validation
+engine/layout.goose   where each weight and the KV cache live in one arena
+engine/model.goose    Model value, deterministic weight init, reset
+engine/forward.goose  single-token transformer forward pass
+engine/sample.goose   greedy and temperature / top-k sampling
+engine/engine.goose   package entry point
+tests/                tensor and engine unit checks + a C-host FFI test
 examples/tensor_demo.goose
 ```
 
@@ -73,6 +87,35 @@ the reference and the fallback.
 contract is `0` on success and `-1` on a size mismatch; nothing aborts.
 [tests/ffi_main.c](tests/ffi_main.c) is a complete host.
 
+## Engine
+
+A decoder-only transformer: learned absolute position embeddings, RMSNorm,
+multi-head self attention over a KV cache, SwiGLU feed-forward blocks, and a
+separate output head. Decoding is autoregressive — `forward_into` consumes one
+token at `m.pos`, appends its K/V to the cache, writes `n_vocab` logits and
+advances the position.
+
+**One arena.** All weights and the whole KV cache live in a single `f32[>..]`
+inside `Model`. That is forced by the language (one resizable per struct) and is
+also the right shape here: no pointers, no per-layer allocations, and a `Model`
+is a plain value that can be copied and returned. `Layout` records every region
+offset, with all parameters first and every K/V region last, so `reset` clears
+from one boundary to the end and cannot touch a weight.
+
+**Destination-passing forward.** The pass runs in one local scratch buffer
+carved once into named slices (`x`, `h`, `q`, `attn`, `g1`, `g3`, `scores`),
+reusing each as soon as its previous value is dead. Kernels are the tensor
+layer's flat-slice functions, so the engine has no math of its own.
+
+**Deterministic weights.** `init(cfg, seed)` fills the arena with splitmix64
+Gaussian noise (norm scales start at 1, everything else at 0.02) and zeroes the
+cache. The same seed gives a bit-identical model, which is what the tests rely
+on. Reading real checkpoints is the facilities layer's job.
+
+**Sampling.** `greedy` is argmax. `sample` applies temperature and an optional
+top-k mask, exponentiates relative to the maximum logit so a large value cannot
+overflow, and draws with the caller's `rng` — stateless apart from that seed.
+
 ## API at a glance
 
 ```goose
@@ -87,7 +130,8 @@ tensor::get2(t, i, j)          tensor::set2(t, i, j, v)   tensor::numel(t)
 
 // arithmetic and matrix ops (each also has an `_into` form)
 tensor::add(a, b)              tensor::sub / mul / div    tensor::neg(t)
-tensor::matmul(a, b)           tensor::linear(x, w, b)    tensor::dot(a, b)
+tensor::matmul(a, b)           tensor::matvec(w, x)       tensor::linear(x, w, b)
+tensor::dot(a, b)
 
 // activations
 tensor::relu(t)                tensor::sigmoid(t)         tensor::gelu(t)
@@ -97,7 +141,7 @@ tensor::silu(t)
 tensor::sum_all(t)             tensor::mean_all(t)        tensor::max_all(t)
 tensor::argmax_all(t)          tensor::sum_rows(t)        tensor::mean_rows(t)
 tensor::max_rows(t)            tensor::softmax_rows(t)    tensor::layer_norm_rows(t, eps)
-tensor::rms_norm_rows(t, eps)
+tensor::rms_norm_rows(t, eps)  tensor::rms_norm_weighted_rows(t, w, eps)
 
 // comparison and display
 tensor::allclose(a, b, eps)    tensor::show(t)            tensor::to_string(t)
@@ -106,28 +150,57 @@ tensor::allclose(a, b, eps)    tensor::show(t)            tensor::to_string(t)
 Arithmetic broadcasts in two cases: `b` is a vector of the last dimension (a
 bias), or `b` holds one element.
 
+The engine:
+
+```goose
+engine::ModelConfig { n_vocab, n_embd, n_head, n_layer, n_ff, n_ctx, eps }
+engine::default_config()          engine::MAX_LAYERS       engine::valid(cfg)
+engine::build_layout(cfg)         engine::cache_start(lay, cfg)
+
+engine::init(cfg, seed)           engine::reset(m)
+engine::forward_into(m, token, logits)   engine::forward(m, token)
+engine::greedy(logits)            engine::sample(logits, temperature, top_k, rng)
+```
+
 ## Run it
 
 ```sh
-goose check tensor/tensor.goose        # typecheck the package
-goose run tests/tensor_test.goose      # 50 unit checks
+goose check tensor/tensor.goose        # typecheck the tensor package
+goose check engine/engine.goose        # typecheck the engine package
+goose run tests/tensor_test.goose      # 53 tensor checks
+goose run tests/engine_test.goose      # 32 engine checks
 goose run examples/tensor_demo.goose   # a miniature transformer step
 sh tests/ffi_test.sh                   # C host -> zero-copy Goose kernels
 sh tests/run.sh                        # all of the above
 ```
 
-Using the package from a checkout:
+Using the packages from a checkout:
 
 ```goose
 import tensor from "../AIinGoose/tensor";
+import engine from "../AIinGoose/engine";
+```
+
+A minimal decoding loop:
+
+```goose
+var cfg = engine::default_config();
+var m   = engine::init(cfg, 1234);
+var logits = tensor::zeros([cfg.n_vocab]);
+var r = rng { s: 42 };
+var token: i64 = 1;
+while m.pos < cfg.n_ctx {
+    engine::forward_into(m, token, logits.data[..]);
+    token = engine::sample(logits.data[..], 0.8, 40, r);
+}
 ```
 
 ## Roadmap
 
-1. **Tensor** — this pass. Next: strided views, batched matmul, FP16 storage
-   with FP32 accumulation, a C/NEON/AVX kernel backend behind the same seam.
-2. **Engine** — model config, weight loading, transformer block, KV cache,
-   greedy and sampling decode.
+1. **Tensor** — done. Next: strided views, batched matmul, FP16 storage with
+   FP32 accumulation, a C/NEON/AVX kernel backend behind the same seam.
+2. **Engine** — done. Next: weight loading from a checkpoint, grouped-query
+   attention, RoPE, BPE tokenization hooks, batched prefill.
 3. **Facilities** — tokenizer, chat templates, sampling policies, model files.
 4. **CLI / TUI** — a runnable CLI first, then a TUI built on
    [goose-tui](https://github.com/ZHENGSY/goose-tui).

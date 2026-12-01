@@ -160,6 +160,22 @@ fn main() {
     let rn_ms = tensor::mean_rows(rn_sq);
     check("rmsnorm mean square is 1", tensor::allclose(rn_ms, ones2, 0.0001));
 
+    let unit_w = tensor::ones([3]);
+    let weighted_rn = tensor::rms_norm_weighted_rows(g, unit_w, 0.00001);
+    check("rmsnorm weighted by ones matches plain", tensor::allclose(weighted_rn, rn, 0.0001));
+
+    let twice_w = tensor::from_slice([3], [2.0, 2.0, 2.0]);
+    let doubled_rn = tensor::rms_norm_weighted_rows(g, twice_w, 0.00001);
+    let doubled_rn_expected = tensor::mul_scalar(rn, 2.0);
+    check("rmsnorm weighted doubles", tensor::allclose(doubled_rn, doubled_rn_expected, 0.0001));
+
+    // matvec: one vector through a weight matrix
+    let mv_w = tensor::from_slice([2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    let mv_x = tensor::from_slice([3], [1.0, 1.0, 1.0]);
+    let mv = tensor::matvec(mv_w, mv_x);
+    let mv_expected = tensor::from_slice([2], [6.0, 15.0]);
+    check("matvec", tensor::allclose(mv, mv_expected, 0.0001));
+
     // --- activations ---------------------------------------------------------
     let z = tensor::from_slice([3], [-1.0, 0.0, 2.0]);
     let relu_z = tensor::relu(z);

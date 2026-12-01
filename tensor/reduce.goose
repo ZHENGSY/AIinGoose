@@ -110,3 +110,20 @@ fn rms_norm_rows(t: const Tensor&, eps: f32) -> Tensor {
     rms_norm_rows_into(out, t, eps);
     return out;
 }
+
+// RMSNorm with a learned per-feature weight: the normalization an LLM block
+// applies before attention and before the feed-forward net.
+fn rms_norm_weighted_rows_into(dst: Tensor&, t: const Tensor&, weight: const Tensor&, eps: f32) {
+    let cols = last_dim(t);
+    if weight.rank != 1 || weight.shape[0] != cols {
+        fail("rms_norm_weighted: weight must match the last dimension");
+    }
+    prepare(dst, t.shape[..t.rank]);
+    rms_norm_weighted_rows_into_raw(dst.data[..], t.data[..], weight.data[..], cols, eps);
+}
+
+fn rms_norm_weighted_rows(t: const Tensor&, weight: const Tensor&, eps: f32) -> Tensor {
+    var out = zeros_like(t);
+    rms_norm_weighted_rows_into(out, t, weight, eps);
+    return out;
+}
