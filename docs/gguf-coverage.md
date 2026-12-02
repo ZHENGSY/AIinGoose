@@ -171,9 +171,49 @@ Measured in this repo (Qwen2.5-0.5B Q4_K_M, M3 Pro, short context):
 | llama.cpp, CPU only | ≈ 60 tok/s |
 | llama.cpp, Metal | ≈ 180 tok/s |
 
-A pure-Goose version has not been benchmarked. At best it would be comparable
-to the scalar C path; the block unpacking and the activation table would add
-work. Treat 2–3× as the expected cost, not a measured one.
+A pure-Goose version has not been benchmarked. The 2–3× is an extrapolation
+from the measured steps in this repo, with one explicit assumption:
+
+| measured step | decode @128 | source |
+|---|---|---|
+| scalar C, single thread, f32 weights, f32 KV | 21.4 tok/s | pre-P0 (not directly comparable) |
+| + GCD threads, still f32 weights | 32.8 tok/s | P0 |
+| quantised weights, scalar C + GCD, f32 KV | 31.5 / 22.5 / 18.1 @128/512/1024 | P1 |
+| + NEON integer dots | 64.8 tok/s | P1b |
+| + f16 KV | 75.6 / 59.3 / 44.5 @128/512/1024 | P4 |
+
+The assumption is that pure Goose lands near the **scalar-C row**, not the
+NEON row. The reasoning:
+
+- Goose lowers to C and is compiled with the same `-O3 -ffast-math`, so it has
+  the same optimiser, not a better one.
+- `simd fn` emits a C loop per ISA and lets the C compiler vectorise it; it is
+  not a hand-written intrinsic. The C hot path's advantage is `vdotq_s32` over
+  4/5/6-bit blocks and a precomputed Q8 activation table, with no f32 row
+  materialised.
+- A Goose implementation either unpacks each block into an f32 scratch row and
+  dots that (strictly more work), or writes the same scalar unpacking plus
+  slice checks (same ceiling, no intrinsic). Autovectorising 4-bit extraction,
+  variable shifts and a reduction into `vdotq_s32` is not reliable.
+
+Against the current 75.6 / 59.3 / 44.5, the scalar-C row is
+**2.4× / 2.6× / 2.5×** slower. Goose overhead (slice checks, the generated
+code) pushes that toward 3×. Without equivalent threading it would be worse,
+but the pre-P0 21.4 tok/s also ran f32 weights, so it is not a clean
+single-threaded quantised baseline. So "2–3×" is the likely band — neither end
+is a measured pure-Goose number. The GGUF path has had a C sidecar since its
+first commit (`3a0561d`), so there is no historical pure-Goose baseline to
+measure.
+
+What would move the estimate:
+
+- Goose gaining an integer dot-product, f16 storage or a thread pool would
+  shrink the gap; the current kernel surface (`f32[:]` only) has none of them.
+- For F32/F16 weights the quantised-block argument does not apply: plain f32
+  loops are exactly what `simd fn` autovectorises, so a pure-Goose F32 path
+  could be competitive.
+- A version that dequantises all weights to f32 at load is not comparable: it
+  breaks the "weights stay quantised" rule and moves 5× the bytes.
 
 ### 6.4 Options
 
