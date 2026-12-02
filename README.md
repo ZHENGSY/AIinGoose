@@ -52,13 +52,13 @@ it:
 4. **A real checkpoint, checked against a reference.** GGUF v3 is parsed in C;
    Goose holds the model, the KV cache and the Qwen2 forward. Acceptance is not
    "it prints words": tokenisation equals `llama-tokenize` id for id, and the
-   last-position logits reach cosine 0.99946 with an identical top-1.
+   last-position logits reach cosine 0.99952 with an identical top-1.
 5. **Speed in measured steps.** [`docs/gguf-plan.md`](docs/gguf-plan.md)
    compares llama.cpp, Quintrit, Colibri and DwarfStar and orders the work:
    threads (done, 21.4 → 32.8 tok/s), quantised weights in place (done,
-   2.5 GB → 470 MB), SIMD integer dots (next), batched prefill, mmap, KV in
-   f16, more architectures, Metal. Every step names its gain and its acceptance
-   test; correctness stays the gate.
+   2.5 GB → 470 MB), NEON integer dots (done, 32.8 → 64.8 tok/s), batched
+   prefill (next), mmap, KV in f16, more architectures, Metal. Every step names
+   its gain and its acceptance test; correctness stays the gate.
 
 ## Requirements
 
@@ -247,22 +247,23 @@ for its quantised dot products, while this engine quantises them to Q8_0 per
 `yellow` after "primary colors are red,") can order differently.
 
 **Performance.** Qwen2.5-0.5B-Instruct Q4_K_M, Apple M3 Pro, weights quantised
-in place, C matvec/attention compiled with `-O3 -ffast-math`, large projections
-split over a user-initiated GCD queue, 2048-token window:
+in place, C matvec/attention compiled with `-O3 -ffast-math`, NEON `vdotq_s32`
+integer dots, large projections split over a user-initiated GCD queue,
+2048-token window:
 
 | prompt | prefill | TTFT | decode | TPOT |
 |---|---|---|---|---|
-| 128 | 32.9 tok/s | 3.9 s | 31.5 tok/s | 31.7 ms |
-| 512 | 30.3 tok/s | 16.9 s | 22.5 tok/s | 44.5 ms |
-| 1024 | 25.4 tok/s | 40.3 s | 18.1 tok/s | 55.4 ms |
+| 128 | 69.1 tok/s | 1.9 s | 64.8 tok/s | 15.4 ms |
+| 512 | 53.7 tok/s | 9.5 s | 34.0 tok/s | 29.4 ms |
+| 1024 | 39.1 tok/s | 26.2 s | 25.8 tok/s | 38.7 ms |
 
-Decode falls with context because attention still runs in Goose. The weights
-are read once per token — 468 MB instead of 2.5 GB — but the decode loop is now
-compute-bound in scalar integer dots, so the memory saving shows up as memory,
-not speed. Prefill is one token at a time — there is no batched prompt
-processing — so TTFT is prompt length times about 35 ms. For reference,
-llama.cpp with Metal on the same machine reports about 180 tok/s generation for
-this file; the gap is SIMD and the attention loop. `docs/gguf-plan.md` sets out
+The integer dots moved decode from compute-bound to memory-bound: short-context
+generation doubled (31.5 → 64.8 tok/s) and prefill went from 32.9 to 69.1
+tok/s. Decode still falls with context because attention runs in Goose, and
+prefill is one token at a time — there is no batched prompt processing — so
+TTFT is prompt length times about 25 ms. For reference, llama.cpp with Metal on
+the same machine reports about 180 tok/s generation for this file; the gap is
+the attention loop and the lack of a GPU backend. `docs/gguf-plan.md` sets out
 how to close it.
 
 ```sh

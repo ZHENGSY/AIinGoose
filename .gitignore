@@ -1,4 +1,5 @@
 .DS_Store
+.trae/
 .goose/
 *.tmp
 tests/tensor_test

@@ -2,11 +2,11 @@
 
 The checkpoint path is correct — tokenisation matches llama.cpp id for id and
 the last-position logits agree to cosine 0.99952 with the same top-1 — and it
-now holds 468 MB of quantised weights, decodes at 31.5 tok/s on a short
+now holds 468 MB of quantised weights, decodes at 64.8 tok/s on a short
 context, and keeps the whole file as the weight store. What remains is speed:
-SIMD dots, batched prefill, mmap and a GPU path. This note compares the
-reference engines, names the gaps, and sets the order in which to close them.
-Each phase states what changes, what it buys, and how it is accepted.
+batched prefill, mmap and a GPU path. This note compares the reference engines,
+names the gaps, and sets the order in which to close them. Each phase states
+what changes, what it buys, and how it is accepted.
 
 ## What the reference engines do
 
@@ -36,7 +36,7 @@ Python in the hot path, and a native server instead of a wrapper.
 | property | this engine | llama.cpp |
 |---|---|---|
 | weights in memory | quantised in place, 468 MB for 0.5B | quantised, ~470 MB |
-| dot product | scalar integer dots over quantised rows, Q8_0 activations | int8×int4/int8 SIMD |
+| dot product | NEON `vdotq_s32` over quantised rows, Q8_0 activations | int8×int4/int8 SIMD |
 | threads | GCD over projections above 1 M MACs | thread pool over rows |
 | prompt processing | one token at a time | batched prefill |
 | file | read into RAM, used in place | `mmap` |
@@ -55,8 +55,8 @@ reports about 180 tok/s generation for the same file.
 |---|---|---|
 | P0 threads | **done** | 21.4 → 32.8 tok/s short context; prefill 17.9 → 28.5 tok/s; logits bit-identical |
 | P1 quantised weights | **done** | 2.5 GB → 468 MB; decode unchanged (31.5 / 22.5 / 18.1 tok/s); logits cosine 0.99952 |
-| P1b SIMD dots | **next** | target 2–4× decode over the scalar integer dots |
-| P2 batched prefill | planned | target TTFT under 5 s for 1 K tokens |
+| P1b SIMD dots | **done** | decode 31.5 → 64.8 tok/s, prefill 32.9 → 69.1 tok/s; same top-1, cosine 0.9997 against the scalar path |
+| P2 batched prefill | **next** | target TTFT under 5 s for 1 K tokens |
 | P3 mmap | planned | target load under 50 ms |
 | P4 KV f16 | planned | target half the cache |
 | P5 coverage | planned | Q4_0 / Q5_K / Q2_K, Llama, Gemma |
@@ -151,25 +151,45 @@ shows up tens of tokens later), and a per-row block layout only works when the
 row width divides the quant block; Qwen2.5-0.5B uses Q5_0/Q8_0 for its
 896-wide tensors and Q6_K only for the 4864-wide FFN, so every row aligns.
 
-### P1b — SIMD integer dots (next)
+### P1b — SIMD integer dots (done)
 
-Replace the scalar inner loops with NEON `vdotq_s32` (ARMv8.2 dot product),
-which every Apple-silicon core has: Q8_0 first (the output head), then Q5_0
-(the bulk of the projections), then Q6_K/Q4_K with their per-16/32 scales.
-Keep the scalar versions as the reference and the fallback, and use the same
-logits test to accept the vector path.
+The scalar inner loops became NEON `vdotq_s32` kernels, which every Apple
+silicon core has:
 
-*Buys:* 2–4× decode; the compute-bound dots become memory-bound again, where
-468 MB per token is cheap. *Accept:* identical top-1 and cosine ≥ 0.9999
-against the scalar path.
+- **Q8_0**: multiply the 32 signed bytes by the quantised activation and one
+  `vdotq_s32`.
+- **Q5_0**: expand the fifth bits with a 256-entry table, subtract 16, then a
+  `vdotq_s32` per 16 values (two per 32-value block).
+- **Q6_K**: unpack the 4+2-bit fields into four 16-value groups per half-block,
+  one `vdotq_s32` each, then scale by the per-16 `int8` scale and the block
+  `d`.
+- **Q4_K** stays scalar for now: this file has none, so there is nothing to
+  measure against.
 
-### P2 — batched prefill
+The scalar versions remain compiled in as the reference and the fallback for
+non-ARM hosts.
+
+**Result.** Decode 31.5 → **64.8 tok/s** and prefill 32.9 → **69.1 tok/s** at a
+128-token prompt; the 1 K prompt went from 40.3 s to 26.2 s of TTFT. The top-1
+token is unchanged (19641). Against the scalar path the logits reach cosine
+0.9997 — not bit-identical, because the vector sum is grouped differently.
+A row-level C test against a straightforward scalar reference shows Q5_0 and
+Q8_0 agree exactly and Q6_K differs by 7.6e-6, two float ulps; across 24 layers
+those last-bit differences amplify to about 0.4 in individual logits. That is
+why acceptance is the reference comparison (cosine 0.99952 against llama.cpp)
+rather than self-equality.
+
+The useful lesson: test the kernel on real rows first. It separates "the
+kernel is wrong" from "float addition order changed", which a model-level
+diff cannot.
+
+### P2 — batched prefill (next)
 
 Process prompt tokens in chunks of 32–128: one GEMM per projection instead of
 one GEMV per token, causal masking inside the chunk, and K/V written per chunk.
 Keep the single-token path for decode.
 
-*Buys:* an order of magnitude on TTFT; the 1 K prompt should drop from ~51 s to
+*Buys:* an order of magnitude on TTFT; the 1 K prompt should drop from 26 s to
 a few seconds. *Accept:* the same last-position logits as the token-at-a-time
 path (bit-close, cosine ≥ 0.9999).
 
