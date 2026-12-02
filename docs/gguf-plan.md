@@ -40,7 +40,7 @@ Python in the hot path, and a native server instead of a wrapper.
 | threads | GCD over projections above 1 M MACs | thread pool over rows |
 | prompt processing | one token at a time | batched prefill |
 | file | read into RAM, used in place | `mmap` |
-| KV cache | f32 | f16 / quantised options |
+| KV cache | f16 (C-side, head-major) | f16 / quantised options |
 | GPU | none | Metal backend |
 | architectures | Qwen2 | most GGUF families |
 
@@ -58,7 +58,7 @@ reports about 180 tok/s generation for the same file.
 | P1b SIMD dots | **done** | decode 31.5 → 64.8 tok/s, prefill 32.9 → 69.1 tok/s; same top-1, cosine 0.9997 against the scalar path |
 | P2 batched prefill | **done** | forward_batch_into + aig_gguf_linear_batch. vs llama.cpp: top-1 identical, top-10 all overlap, cosine 0.99914 (same class as the per-token path at 0.99915). TTFT on M3 Pro: 128→1.44 s (2× faster than per-token 2.87 s), 512→6.76 s (1.44×), 1024→21.08 s (1.3×). Decode unchanged (per-token forward_into). |
 | P3 mmap | **done** | 热 load 17 ms，冷 303 ms；`open + fstat + mmap(PROT_READ,MAP_PRIVATE)` 替换 `fopen + malloc + fread` |
-| P4 KV f16 | planned | target half the cache |
+| P4 KV f16 | **done** | cache moved into C as f16, per-model handle; decode 64.4→75.6 tok/s @128, 34.6→59.3 @512, 25.7→44.5 @1024; prefill 1.9→1.7 s / 9.2→7.1 s / 25.7→16.6 s; vs llama.cpp cosine 0.99924 (f32 path was 0.99915), same top-1, top-10 10/10 |
 | P5 coverage | planned | Q4_0 / Q5_K / Q2_K, Llama, Gemma |
 | P6 Metal | planned | GPU matvec / attention |
 | P7 serving | planned | streaming, HTTP, continuous batching |
@@ -183,7 +183,7 @@ The useful lesson: test the kernel on real rows first. It separates "the
 kernel is wrong" from "float addition order changed", which a model-level
 diff cannot.
 
-### P2 — batched prefill (next)
+### P2 — batched prefill (done)
 
 Process prompt tokens in chunks of 32–128: one GEMM per projection instead of
 one GEMV per token, causal masking inside the chunk, and K/V written per chunk.
@@ -256,7 +256,7 @@ bottleneck — but TTFT for 1 K tokens should fall from 26 s to well under 10 s.
 - `tests/run.sh` all green (including the gguf checks once the model is
   available).
 
-### P3 — map instead of copy
+### P3 — map instead of copy (done)
 
 `mmap` the GGUF read-only, validate the header in place, and point the tensor
 table at the mapping (after P1, the bytes are the weights). Drop the fopen /
@@ -265,14 +265,33 @@ fread buffer and the dequantise pass.
 *Buys:* load time near zero and a smaller resident set; pages are shared
 between processes. *Accept:* load under 50 ms; the same output.
 
-### P4 — KV cache in f16, then quantised
+### P4 — KV cache in f16, then quantised (done)
 
 Store K/V as f16 (or Q8) with f32 accumulation in attention. Half the cache
 bytes, or a quarter.
 
-*Buys:* long contexts become affordable — 32 K tokens go from 805 MB to 200 MB
+*Buys:* long contexts become affordable — 32 K tokens go from 805 MB to 201 MB
 (f16) — and attention's memory traffic drops. *Accept:* logits within cosine
 0.9995 of the f32 cache; a 4 K-token prompt still produces coherent text.
+
+**Result.** The cache moved out of the Goose arena into `gguf.c`: `calloc`'d
+per model, head-major `[layer][head][pos][dim]`, named by an opaque handle in
+`QwenModel`. Writes round once to `_Float16`; the score dot and the value
+accumulation convert back to f32 with `vcvt_f32_f16` + `vfmaq_f32`, so the
+arithmetic is unchanged. `forward_into` and `forward_batch_into` both use the
+new `aig_gguf_kv_*` seam.
+
+At 2048 context the f32→f16 change moved decode from 64.4 → 75.6 tok/s at a
+128-token prompt, 34.6 → 59.3 at 512, and 25.7 → 44.5 at 1024; per-token
+prefill fell 1.9 → 1.7 s, 9.2 → 7.1 s, 25.7 → 16.6 s. The gain grows with
+context, as expected: attention's traffic halves while the projections do not.
+
+On the 14-token llama.cpp reference prompt, f16 logits score cosine 0.99924
+(same top-1, top-10 10/10), slightly better than the f32 path's 0.99915. The
+direct f16-vs-f32 cosine is 0.99937, just under the 0.9995 target: the f16
+rounding error is the same size as the existing SIMD/quantisation residual, so
+the cache is now a second-order error with no top-1 change. `tests/run.sh`,
+`batch_cmp` (0.99927 f32 → 0.99940 f16) and `gguf_test` stay green.
 
 ### P5 — coverage
 

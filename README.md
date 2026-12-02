@@ -57,7 +57,8 @@ it:
    compares llama.cpp, Quintrit, Colibri and DwarfStar and orders the work:
    threads (done, 21.4 → 32.8 tok/s), quantised weights in place (done,
    2.5 GB → 470 MB), NEON integer dots (done, 32.8 → 64.8 tok/s), batched
-   prefill (next), mmap, KV in f16, more architectures, Metal. Every step names
+   prefill (done, 2× TTFT), mmap (done, 17 ms hot load), f16 KV cache (done,
+   long-context decode up to 1.7×), more architectures, Metal. Every step names
    its gain and its acceptance test; correctness stays the gate.
 
 ## Requirements
@@ -88,7 +89,7 @@ facilities/facilities.goose package entry point
 settings/settings.goose  model path and sampling from a config file (or the environment)
 gguf/gguf.goose       package entry point
 gguf/capi.goose       Config and the extern fns to the C seam
-gguf/model.goose      QwenModel: load, norm copies, KV arena, reset
+gguf/model.goose      QwenModel: load, norm copies, f16 KV handle, reset
 gguf/forward.goose    one token through a Qwen2 checkpoint
 gguf/tokenizer.goose  the checkpoint's byte-level BPE vocabulary
 gguf/src/gguf.c       GGUF parsing, dequantisation, BPE, C matvec/attention
@@ -207,9 +208,10 @@ projection — and the large projections are split over an explicit
 `dispatch_apply` queue. The transformer itself (RMSNorm, RoPE, grouped-query
 attention, residuals, sampling) is Goose code over the tensor layer's kernels.
 
-**Memory.** The weights stay in the file's 468 MB (Q4_K_M), plus a 50 MB KV
-cache at a 2048-token window. Loading is a single read of the file — a few
-seconds from an external volume and well under a second from the internal disk.
+**Memory.** The weights stay in the file's 468 MB (Q4_K_M), plus a 25 MB f16
+KV cache at a 2048-token window. Loading maps the file rather than copying it —
+about 17 ms once the pages are warm. Multiple models are opened one at a time:
+the C state (tensor table and cache) belongs to the most recent `load`.
 
 ```sh
 goose run cli/main.goose -- \
@@ -221,7 +223,7 @@ The CLI wraps the prompt in the Qwen2.5 chat template
 (`<|im_start|>user ... <|im_end|><|im_start|>assistant`) unless `--raw` is
 given, prints the sampled text, and reports load, prefill, TTFT and decode
 throughput with the hardware and compiler flags. `--ctx` caps the window;
-the default is the checkpoint's own 32 K, which costs 805 MB of KV cache.
+the default is the checkpoint's own 32 K, which costs 402 MB of f16 KV cache.
 
 **Correctness.** Tokenisation matches `llama-tokenize` id for id, both for
 plain text and for the chat template:
@@ -244,7 +246,10 @@ llama.cpp (CPU, same Q4_K_M file, reference dumped with the llama.cpp library):
 The residual difference is expected: llama.cpp quantises activations to Q8_K
 for its quantised dot products, while this engine quantises them to Q8_0 per
 32 values. The two agree on the top token; near-ties (for example `blue` vs
-`yellow` after "primary colors are red,") can order differently.
+`yellow` after "primary colors are red,") can order differently. The f16 KV
+cache adds a second-order error of the same size: on the 14-token reference
+prompt it still scores cosine 0.99924 against llama.cpp with an identical
+top-1 and a 10/10 top-10 overlap.
 
 **Performance.** Qwen2.5-0.5B-Instruct Q4_K_M, Apple M3 Pro, weights quantised
 in place, C matvec/attention compiled with `-O3 -ffast-math`, NEON `vdotq_s32`
@@ -253,15 +258,18 @@ integer dots, large projections split over a user-initiated GCD queue,
 
 | prompt | prefill (batch) | TTFT (batch) | prefill (1/token) | TTFT (1/token) | decode | TPOT |
 |---|---|---|---|---|---|---|
-| 128 | 89.0 tok/s | 1.44 s | 44.5 tok/s | 2.87 s | 60–65 tok/s | ~16 ms |
-| 512 | 75.7 tok/s | 6.76 s | 52.7 tok/s | 9.72 s | 35–37 tok/s | ~29 ms |
-| 1024 | 48.6 tok/s | 21.08 s | 37.4 tok/s | 27.35 s | ~23 tok/s | ~39 ms |
+| 128 | 89.0 tok/s | 1.44 s | 77.3 tok/s | 1.66 s | 75.6 tok/s | ~13 ms |
+| 512 | 75.7 tok/s | 6.76 s | 72.4 tok/s | 7.08 s | 59.3 tok/s | ~17 ms |
+| 1024 | 48.6 tok/s | 21.08 s | 61.5 tok/s | 16.64 s | 44.5 tok/s | ~22 ms |
 
-M3 Pro, external volume cold read. Batched prefill (P2) runs one GEMM per
-linear layer over the whole prompt instead of one GEMV per token:
-TTFT for a 128-token prompt drops from 2.9 s to 1.4 s (2×), and for 1024
-from 27 s to 21 s (1.3×). The speedup shrinks with prompt length because
-RoPE, causal dots and KV writes are still per-token. Decode is unchanged.
+M3 Pro, external volume, warm page cache after `mmap`. Batched prefill (P2)
+runs one GEMM per linear layer over the whole prompt instead of one GEMV per
+token: TTFT for a 128-token prompt drops from 2.9 s to 1.4 s (2×), and for 1024
+from 27 s to 21 s (1.3×). The f16 KV cache (P4) halves attention's memory
+traffic: on the same run the one-token-at-a-time path went from 64.4 to 75.6
+tok/s at 128 tokens, 34.6 to 59.3 at 512, and 25.7 to 44.5 at 1024. The
+speedup grows with context; the projections, not attention, bound short
+contexts.
 
 ```sh
 goose run tests/gguf_test.goose -- MODEL.gguf    # 11 correctness checks

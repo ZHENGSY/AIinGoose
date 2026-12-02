@@ -20,8 +20,8 @@ AIinGoose/
 │   ├── gguf.goose       # 包入口：load, encode, tokenize
 │   ├── capi.goose       # Goose → C extern 声明
 │   ├── forward.goose    # forward_into (per-token) + forward_batch_into
-│   ├── model.goose      # QwenModel 布局 / layer 索引 / reset
-│   ├── src/gguf.c       # 整个 C seam（mmap + parse + quantise + matvec + attention）
+│   ├── model.goose      # QwenModel 布局 / layer 索引 / f16 KV 句柄 / reset
+│   ├── src/gguf.c       # 整个 C seam（mmap + parse + quantise + matvec + f16 KV attention）
 │   └── gguf.build       # c_sources + c_flags_cc
 ├── tensor/            # f32 张量和 element-wise kernel（rms_norm, silu, softmax, matvec）
 ├── engine/            # 合成权重的最小 forward（GGUF 之外的 fallback）
@@ -34,31 +34,39 @@ AIinGoose/
 
 构建：`c_flags_cc = ["-O3","-ffast-math","-fblocks"]`，Goose 会自动 compile C 源 + link。
 
-## 当前性能（M3 Pro / 外置卷冷读 / 469 MB Qwen2.5-0.5B Q4_K_M）
+## 当前性能（M3 Pro / 外置卷 / 469 MB Qwen2.5-0.5B Q4_K_M）
 
-| prompt | per-token TTFT | batch TTFT | batch prefill | decode | TPOT |
+P4（f16 KV）之后的 per-token 基准；batch 列仍是 P2 的测量值，尚未在 P4 后重跑。
+
+| prompt | per-token TTFT | batch TTFT (P2) | batch prefill (P2) | decode | TPOT |
 |---|---|---|---|---|---|
-| 128 | 2.87 s | **1.44 s (2×)** | 89 tok/s | 60–65 tok/s | ~16 ms |
-| 512 | 9.72 s | **6.76 s (1.4×)** | 76 tok/s | 35–37 tok/s | ~29 ms |
-| 1024 | 27.35 s | **21.08 s (1.3×)** | 49 tok/s | ~23 tok/s | ~39 ms |
+| 128 | **1.66 s** | 1.44 s | 89 tok/s | **75.6 tok/s** | ~13 ms |
+| 512 | **7.08 s** | 6.76 s | 76 tok/s | **59.3 tok/s** | ~17 ms |
+| 1024 | **16.64 s** | 21.08 s | 49 tok/s | **44.5 tok/s** | ~22 ms |
+
+P4 前同一台机器、同一路径：decode 64.4 / 34.6 / 25.7 tok/s，per-token prefill
+1.89 / 9.18 / 25.66 s。f16 KV 让长上下文的 attention 读取减半，上下文越长收益越大。
 
 Load time：冷 303 ms，**热 17–19 ms**（mmap）。
 
 vs llama.cpp（同模型、同 prompt、CPU-only）：
-- llama.cpp Metal 模式生成约 **180 tok/s**（本引擎 65 tok/s）
-- llama.cpp CPU-only 生成约 **60 tok/s**（本引擎 65 tok/s，decode 追平）
-- 本引擎 **prefill 仍远慢**：主要 bottleneck 是 per-token 的 RoPE + causal attention dots + KV writes
+- llama.cpp Metal 模式生成约 **180 tok/s**（本引擎 75.6 tok/s @128）
+- llama.cpp CPU-only 生成约 **60 tok/s**（本引擎短上下文已超过，长上下文仍接近）
+- 本引擎 **prefill 仍慢于 llama.cpp**：per-token 的 RoPE + causal attention dots 仍是主因
 
 ## 正确性 gate
 
 | 对比 | cosine | max | top-1 | top-10 |
 |---|---|---|---|---|
 | Goose per-token ↔ batch（1 token） | ≈ 1.0 | — | = | = |
-| Goose per-token ↔ batch（14 token） | 0.99924 | 0.385 | 40 = | — |
-| **Goose batch ↔ llama.cpp** | **0.99914** | **0.437** | **40 =** | **10/10** |
-| Goose per-token ↔ llama.cpp | 0.99915 | 0.447 | 40 = | 10/10 |
+| Goose per-token ↔ batch（14 token, f16 KV） | 0.99940 | 0.400 | 40 = | — |
+| Goose batch ↔ llama.cpp（P2, f32 KV） | 0.99914 | 0.437 | 40 = | 10/10 |
+| Goose per-token ↔ llama.cpp（f32 KV） | 0.99915 | 0.447 | 40 = | 10/10 |
+| **Goose per-token ↔ llama.cpp（f16 KV, P4）** | **0.99924** | **0.509** | **40 =** | **10/10** |
+| Goose f16 ↔ f32 KV（同引擎） | 0.99937 | 0.437 | 40 = | 10/10 |
 
-差异来源：SIMD 累加分组 + `tensor/kernels.goose` 的 `simd fn` 对不同数组长度的路径选择 + 本引擎 vs llama.cpp 的 layer norm / attention 实现细节。
+差异来源：SIMD 累加分组 + `tensor/kernels.goose` 的 `simd fn` 对不同数组长度的路径选择 + 本引擎 vs llama.cpp 的 layer norm / attention 实现细节 + f16 KV 的一次性舍入。
+f16 误差与既有 SIMD/量化残差同量级，没有改变 top-1。
 **验收**：cosine ≥ 0.999（对 llama.cpp），top-1 相同。当前全满足。
 
 参考 logits 文件：`/tmp/ref2.txt`（llama_logits 工具输出）。
@@ -73,6 +81,7 @@ prompt IDs: `151644 8948 198 2610 525 264 10950 17847 13 151645 198 151644 872 1
 | P1b NEON dots | `cc0b955` | `vdotq_s32` 内核，`__ARM_FEATURE_DOTPROD` 守卫；Q5_0 用预计算表展开 high bit | vs 标量 bit-identical (Q5/Q8) / 2 ulp (Q6_K)；vs llama.cpp cosine 0.99952 |
 | P2 batch prefill | `ac6c746` + `76c3d04` | `quantize_q8_batch` + `aig_gguf_linear_batch`；`forward_batch_into`，linear 全走 batch | 1-token cos≈1.0；14-token cos=0.99924；TTFT 2×@128 |
 | P3 mmap | `97d8502` | `open + fstat + mmap(PROT_READ,MAP_PRIVATE)` 替换 `fopen + malloc + fread`；`munmap + close` 替换 `free(g_file)` | 热 load 17-19 ms，所有功能不变 |
+| P4 KV f16 | `084730f` | KvCache 移到 C（per-model 句柄），`_Float16` head-major `[layer][head][pos][dim]`；`kv_new/reset/write/dots_kv/accum_kv`；Goose `mem` 只留 norm | vs llama.cpp cosine 0.99924（f32 0.99915），top-1 40 相同；decode 长上下文 +73% |
 
 ## C 层核心数据结构
 
@@ -84,6 +93,21 @@ static uint64_t g_data_off;  // 从 header 到 tensor table 起始
 ```
 
 每个 tensor 的 data 指针：`t->data = g_file + g_data_off + t->off`（`t->off` 是文件内偏移）。
+
+P4 后 KV cache 也在 C，按模型分配，f16，head-major `[layer][head][pos][dim]`：
+
+```c
+typedef struct {
+    int64_t   n_layer, ctx, kv_dim, hd, n_kv;
+    _Float16 *k;
+    _Float16 *v;
+} KvCache;
+static KvCache **g_kvs;   // handle table, freed on open/close
+static int64_t   g_n_kv, g_kv_cap;
+```
+
+`QwenModel.kv` 保存句柄；Goose 的 `mem` 现在只放 norm 权重。
+写入时一次舍入到 f16；dot/accum 用 `vcvt_f32_f16` + `vfmaq_f32` 转回 f32 累加。
 
 activation 缓冲区：
 - 单 token：`g_qx[cols]`, `g_qdx[cols/32]`, `g_qsum[cols/32]`（Q8_0 每个块 32 值）
@@ -110,8 +134,16 @@ int64_t aig_gguf_embed(int64_t tok_emb, i64 tok_id, sl_f32 dst);
 int64_t aig_gguf_linear(int64_t h, int64_t bh, sl_f32 x, sl_f32 dst);
 int64_t aig_gguf_linear_batch(int64_t h, int64_t bh, sl_f32 x,
     int64_t batch, int64_t x_stride, sl_f32 dst, int64_t dst_stride);
-int64_t aig_gguf_dots(sl_f32 q, sl_f32 k_cache, i64 n_k, sl_f32 out);
-int64_t aig_gguf_accum(sl_f32 scores, sl_f32 v_cache, i64 n_k, sl_f32 out);
+// P4：KV cache 在 C，f16，按模型句柄访问
+int64_t aig_gguf_kv_new(int64_t n_layer, int64_t ctx, int64_t kv_dim,
+    int64_t n_kv);
+int64_t aig_gguf_kv_reset(int64_t kv);
+int64_t aig_gguf_kv_write(int64_t kv, int64_t layer, int64_t pos,
+    sl_f32 k, sl_f32 v);
+int64_t aig_gguf_dots_kv(int64_t kv, int64_t layer, int64_t head,
+    sl_f32 q, int64_t rows, sl_f32 dst);
+int64_t aig_gguf_accum_kv(int64_t kv, int64_t layer, int64_t head,
+    sl_f32 scores, int64_t rows, sl_f32 dst);
 ```
 
 **关键：Goose `const f32[:]` → C `sl_f32` 是 fat struct `{float *data; int64_t len}`**，每个 slice 占 2 个 x-registers。如果 C 函数声明成 `const float *x`（单个参数），后面的 i64 参数全部错位。
@@ -152,6 +184,17 @@ int64_t aig_gguf_accum(sl_f32 scores, sl_f32 v_cache, i64 n_k, sl_f32 out);
 ### 9. Goose `args()` 需要 `import os`
 **坑**：`std` 不 re-export `args`，必须显式 `import os`。
 
+### 10. f16 KV 与多模型生命周期
+**坑**：P4 的 cache 在 C 端按句柄分配，但 `aig_gguf_open` 开头的 `free_state()` 会同时释放旧的
+tensor table 和旧 KvCache。C seam 本来就只支持“一个活跃模型”：测试可以 `load m1 → 用完 →
+load m2`，但不能交错使用两个模型（旧 tensor 句柄也会失效）。
+**约定**：`QwenModel.kv` 是 -1 表示未初始化；`reset` 只清零 cache，不重新分配。
+
+### 11. `_Float16` 的向量路径
+**坑**：`vcvt_f32_f16` / `vld1q_f16` 只在 AArch64 可用；x86 fallback 不能出现 NEON intrinsic。
+**修**：dots/accum 的向量路径用 `#if defined(__aarch64__)` 包住，标量 tail 处理 `hd % 8`。
+交叉语法检查：`clang -target x86_64-apple-macos11 -fsyntax-only -fblocks gguf/src/gguf.c`。
+
 ## 测试
 
 ```
@@ -168,28 +211,25 @@ goose run tests/linear_cmp.goose -- MODEL.gguf   # 控制变量对比
 
 ## 当前状态
 
-- 分支：`main`，ahead of `origin/main` by **8 commits**，尚未 push。
+- 分支：`main`，ahead of `origin/main` by **2 commits**（P4 代码 + 文档），尚未 push。
 - 工作区干净（handover 文档写完一起 push）。
 - 模型：`/Volumes/aiModel/LLModels/aigoose-models/qwen2.5-0.5b-instruct-q4_k_m.gguf` (469MB, Q4_K_M)。
 - 可选备用模型目录：`~/.cache/aigoose-models/`（当前不存在，可复制一份加速热启动）。
 
 ## 后续任务（按影响/成本比排序）
 
-### P4 KV f16 — **推荐下一步**
-把 KV cache 从 f32 换成 f16，cache 大小减半。
-- 改动范围：`gguf/src/gguf.c` attention dots/accum；`gguf/model.goose` layout。
-- 影响：2048 ctx 的 cache 从 ~12 MB 降到 ~6 MB，decode 少一半内存带宽。
-- 风险：f16 精度损失在长上下文是否影响 top-1——需要 cosine gate。
-
-### P5 量化格式覆盖
+### P5 量化格式覆盖 — **推荐下一步**
+P4 已完成，下一步成本最低、收益最广的是补齐格式。
 当前模型只用了 Q4_K_M / Q5_0 / Q6_K。补：
 - Q8_0 / Q4_0 / Q5_K / Q2_K（llama.cpp 常用）
 - Q6_K 的 SIMD dot 已写，但 Q4_K 仍是标量（当前模型没用到，可懒做）
+- 验收：每种格式用一个小模型对比 llama.cpp greedy 输出 + cosine。
 
 ### P6 Metal — 大任务
 GPU 上做 matvec 和 attention。llama.cpp Metal 模式 decode 到 ~180 tok/s。
 - 需要在 `gguf.c` 旁边新增 `gguf-metal.mm`（或拆成 Metal shader 文件）
 - 复用现有 tensor 布局和 GEMM 批量接口
+- f16 KV cache 已经是 Metal 友好的布局（head-major, half）
 - 影响：decode 3× 提速，prefill 也大幅提升
 
 ### P7 serving
@@ -197,7 +237,7 @@ GPU 上做 matvec 和 attention。llama.cpp Metal 模式 decode 到 ~180 tok/s�
 
 ### 其他
 - Qwen2 decoder-only 之外，支持 Llama / Gemma forward（基本一样，小改动）
-- kv cache 的 f16 已经提了
+- attention 仍按 head 逐个调用 C：下一步可以把所有 head 的 QK/AV 合批，减少 14×24 次调用
 - speculative decoding（draft + target）
 
 ## 参考工具
