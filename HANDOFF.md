@@ -231,12 +231,13 @@ goose run tests/linear_cmp.goose -- MODEL.gguf   # 控制变量对比
 
 ## 当前状态
 
-- 分支：`main`，ahead of `origin/main` by **3 commits**（P4 代码 + P4 文档 + P5 代码），尚未 push。
-- 工作区：P5 文档改动待提交。
+- 分支：`main`，ahead of `origin/main` by **4 commits**（P4 代码 + P4 文档 + P5 代码 + P5 文档），尚未 push。
+- 工作区干净。
 - 模型：`/Volumes/aiModel/LLModels/aigoose-models/qwen2.5-0.5b-instruct-q4_k_m.gguf` (469MB, Q4_K_M)。
-  **注意**：外部卷 `aiModel` 在 P5 验证期间掉线（`diskutil list` 已看不到），原文件暂不可用；
-  `~/.cache/aigoose-models/qwen2.5-0.5b-instruct-q4_k_m.gguf` 现在放的是 `out-Q5_K_M.gguf`
-  的副本（498MB），`tests/run.sh` 会用它。卷恢复后请换回原 Q4_K_M 并重跑一次。
+  卷在 P5 期间掉线过，现已恢复；`~/.cache/aigoose-models/` 里的 fallback 已换回同一份
+  文件（sha256 `74a4da8c…`，469MB），不再是 Q5_K_M 的替身。
+  恢复后重跑验收：14-token prompt cosine **0.999245**、top-1 40 相同、top-10 10/10；
+  `tests/run.sh` 全绿。
 - 各格式测试文件在 `/tmp/aigoose-quants/`（Q4_0/Q4_1/Q5_K_M/Q2_K/Q3_K_M/Q5_1，约 2.6GB），
   都是原 Q4_K_M 用 `llama-quantize --allow-requantize` 转出来的。
 
