@@ -1200,8 +1200,8 @@ static void quantize_q8_batch(const float *x, int64_t batch, int64_t stride,
     }
 }
 
-int64_t aig_gguf_linear_batch(int64_t h, int64_t bh, const float *x_data,
-        int64_t batch, int64_t x_stride, float *dst_data, int64_t dst_stride) {
+int64_t aig_gguf_linear_batch(int64_t h, int64_t bh, sl_f32 x,
+        int64_t batch, int64_t x_stride, sl_f32 dst, int64_t dst_stride) {
     if (!g_open || h < 0 || h >= g_nt) { return err("linear_batch: bad tensor"); }
     if (batch <= 0) { return err("linear_batch: batch must be positive"); }
     const Tensor *t = &g_ts[h];
@@ -1223,7 +1223,7 @@ int64_t aig_gguf_linear_batch(int64_t h, int64_t bh, const float *x_data,
 
     if (t->type != GGUF_F32 && t->type != GGUF_F16) {
         if (!ensure_batch(batch, cols)) { return err("linear_batch: out of memory"); }
-        quantize_q8_batch(x_data, batch, x_stride, cols);
+        quantize_q8_batch(x.data, batch, x_stride, cols);
     }
 
     const uint8_t *wbase = t->data;
@@ -1231,35 +1231,35 @@ int64_t aig_gguf_linear_batch(int64_t h, int64_t bh, const float *x_data,
 
     AIG_PARALLEL(rows, rows * cols * batch, r, {
         const uint8_t *row = wbase + (size_t)r * rb;
-        for (int64_t t = 0; t < batch; t++) {
+        for (int64_t tb = 0; tb < batch; tb++) {
             float s;
             switch (type) {
                 case GGUF_F32:
-                    s = dot_f32_row((const float *)row, x_data + t * x_stride, cols);
+                    s = dot_f32_row((const float *)row, x.data + tb * x_stride, cols);
                     break;
                 case GGUF_F16:
-                    s = dot_f16_row(row, x_data + t * x_stride, cols);
+                    s = dot_f16_row(row, x.data + tb * x_stride, cols);
                     break;
                 case GGUF_Q5_0:
                     s = dot_q5_0_row(row, cols,
-                        g_qx_b + t * cols, g_qdx_b + t * (cols / 32));
+                        g_qx_b + tb * cols, g_qdx_b + tb * (cols / 32));
                     break;
                 case GGUF_Q8_0:
                     s = dot_q8_0_row(row, cols,
-                        g_qx_b + t * cols, g_qdx_b + t * (cols / 32));
+                        g_qx_b + tb * cols, g_qdx_b + tb * (cols / 32));
                     break;
                 case GGUF_Q4_K:
                     s = dot_q4_K_row(row, cols,
-                        g_qx_b + t * cols, g_qdx_b + t * (cols / 32),
-                        g_qsum_b + t * (cols / 32));
+                        g_qx_b + tb * cols, g_qdx_b + tb * (cols / 32),
+                        g_qsum_b + tb * (cols / 32));
                     break;
                 case GGUF_Q6_K:
                     s = dot_q6_K_row(row, cols,
-                        g_qx_b + t * cols, g_qdx_b + t * (cols / 32));
+                        g_qx_b + tb * cols, g_qdx_b + tb * (cols / 32));
                     break;
                 default: s = 0.0f; break;
             }
-            dst_data[t * dst_stride + r] = s + (bias ? bias[r] : 0.0f);
+            dst.data[tb * dst_stride + r] = s + (bias ? bias[r] : 0.0f);
         }
     });
     return 0;

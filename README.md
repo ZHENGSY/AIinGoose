@@ -251,20 +251,17 @@ in place, C matvec/attention compiled with `-O3 -ffast-math`, NEON `vdotq_s32`
 integer dots, large projections split over a user-initiated GCD queue,
 2048-token window:
 
-| prompt | prefill | TTFT | decode | TPOT |
-|---|---|---|---|---|
-| 128 | 69.1 tok/s | 1.9 s | 64.8 tok/s | 15.4 ms |
-| 512 | 53.7 tok/s | 9.5 s | 34.0 tok/s | 29.4 ms |
-| 1024 | 39.1 tok/s | 26.2 s | 25.8 tok/s | 38.7 ms |
+| prompt | prefill (batch) | TTFT (batch) | prefill (1/token) | TTFT (1/token) | decode | TPOT |
+|---|---|---|---|---|---|---|
+| 128 | 89.0 tok/s | 1.44 s | 44.5 tok/s | 2.87 s | 60–65 tok/s | ~16 ms |
+| 512 | 75.7 tok/s | 6.76 s | 52.7 tok/s | 9.72 s | 35–37 tok/s | ~29 ms |
+| 1024 | 48.6 tok/s | 21.08 s | 37.4 tok/s | 27.35 s | ~23 tok/s | ~39 ms |
 
-The integer dots moved decode from compute-bound to memory-bound: short-context
-generation doubled (31.5 → 64.8 tok/s) and prefill went from 32.9 to 69.1
-tok/s. Decode still falls with context because attention runs in Goose, and
-prefill is one token at a time — there is no batched prompt processing — so
-TTFT is prompt length times about 25 ms. For reference, llama.cpp with Metal on
-the same machine reports about 180 tok/s generation for this file; the gap is
-the attention loop and the lack of a GPU backend. `docs/gguf-plan.md` sets out
-how to close it.
+M3 Pro, external volume cold read. Batched prefill (P2) runs one GEMM per
+linear layer over the whole prompt instead of one GEMV per token:
+TTFT for a 128-token prompt drops from 2.9 s to 1.4 s (2×), and for 1024
+from 27 s to 21 s (1.3×). The speedup shrinks with prompt length because
+RoPE, causal dots and KV writes are still per-token. Decode is unchanged.
 
 ```sh
 goose run tests/gguf_test.goose -- MODEL.gguf    # 11 correctness checks
