@@ -45,8 +45,12 @@ extern fn aig_gguf_linear(h: i64, bh: i64, x: const f32[:], dst: f32[:]) -> i64;
 extern fn aig_gguf_linear_batch(h: i64, bh: i64, x: const f32[:], batch: i64, x_stride: i64, dst: f32[:], dst_stride: i64) -> i64;
 extern fn aig_gguf_copy(h: i64, dst: f32[:]) -> i64;
 extern fn aig_gguf_embed(h: i64, token: i64, dst: f32[:]) -> i64;
-extern fn aig_gguf_dots(q: const f32[:], k: const f32[:], rows: i64, dst: f32[:]) -> i64;
-extern fn aig_gguf_accum(scores: const f32[:], v: const f32[:], rows: i64, dst: f32[:]) -> i64;
+// The f16 K/V cache: an opaque handle per model, head-major [layer][head][pos][dim].
+extern fn aig_gguf_kv_new(n_layer: i64, ctx: i64, kv_dim: i64, n_kv: i64) -> i64;
+extern fn aig_gguf_kv_reset(kv: i64) -> i64;
+extern fn aig_gguf_kv_write(kv: i64, layer: i64, pos: i64, k: const f32[:], v: const f32[:]) -> i64;
+extern fn aig_gguf_dots_kv(kv: i64, layer: i64, head: i64, q: const f32[:], rows: i64, dst: f32[:]) -> i64;
+extern fn aig_gguf_accum_kv(kv: i64, layer: i64, head: i64, scores: const f32[:], rows: i64, dst: f32[:]) -> i64;
 extern fn aig_gguf_tokenize(text: const u8[:], out: i64[:]) -> i64;
 extern fn aig_gguf_piece(id: i64, out: u8[:]) -> i64;
 extern fn aig_gguf_error(out: u8[:]) -> i64;

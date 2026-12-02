@@ -3,13 +3,13 @@
 //   goose run tests/gguf_bench.goose -- MODEL.gguf [--ctx N]
 //
 // One model, three prompt lengths, greedy decoding: prefill throughput, TTFT,
-// decode throughput and TPOT. Batched prompt processing is not implemented --
-// this engine prefills one token at a time -- so TTFT grows linearly with the
-// prompt, which is exactly what the 128 / 512 / 1024 columns show.
+// decode throughput and TPOT. This bench drives the per-token path on purpose:
+// it isolates decode, which is what the f16 KV cache changes. The batched
+// prefill is measured by `tests/batch_cmp.goose` and the CLI.
 //
-// Weights are f32 in memory (a quantised file is dequantised once at load), so
-// the decode loop is bound by reading the whole model per token. Quote these
-// numbers with the hardware line the CLI prints.
+// Weights stay quantised in the mapped file and the KV cache is f16 in C, so
+// decode is bound by reading the model plus attention over the cache. Quote
+// these numbers with the hardware line the CLI prints.
 
 import std;
 import math;

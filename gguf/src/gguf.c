@@ -168,6 +168,21 @@ static int32_t  g_byte_tok[256];  /* the single-byte token for each byte */
 static int64_t  g_special[32];
 static int      g_n_special;
 
+/* ---- f16 K/V cache ------------------------------------------------------ *
+ * One cache per open model, named by an opaque handle the Goose side keeps in
+ * QwenModel. K and V are stored head-major -- [layer][head][pos][dim] -- so a
+ * head's rows are contiguous over positions and the score pass is a plain
+ * matvec. The blocks hold half-precision values; attention still accumulates
+ * in f32, so the only error is the one-time rounding on the way in. */
+typedef struct {
+    int64_t    n_layer, ctx, kv_dim, hd, n_kv;
+    _Float16  *k;
+    _Float16  *v;
+} KvCache;
+
+static KvCache **g_kvs;
+static int64_t    g_n_kv, g_kv_cap;
+
 static char     g_err[512];
 
 static int64_t err(const char *msg) {
@@ -1303,50 +1318,183 @@ int64_t aig_gguf_embed(int64_t h, int64_t token, sl_f32 dst) {
     return 0;
 }
 
-/* Attention's two hot loops: scores = K q (one head), and out += scores V.
- * Goose would read these fine, but its per-element safety checks cost ~20x;
- * this is the same kind of seam as the projections. */
-int64_t aig_gguf_dots(sl_f32 q, sl_f32 k, int64_t rows, sl_f32 dst) {
-    int64_t hd = q.len;
-    if (hd <= 0 || rows < 0 || k.len != rows * hd || dst.len != rows) {
+/* ---- the f16 K/V cache -------------------------------------------------- */
+
+static int kv_valid(int64_t h) {
+    return h >= 0 && h < g_n_kv && g_kvs[h] != NULL;
+}
+
+int64_t aig_gguf_kv_new(int64_t n_layer, int64_t ctx, int64_t kv_dim,
+        int64_t n_kv) {
+    if (n_layer <= 0 || ctx <= 0 || kv_dim <= 0 || n_kv <= 0 ||
+            kv_dim % n_kv != 0) {
+        return err("kv: bad shape");
+    }
+    KvCache *c = (KvCache *)calloc(1, sizeof(KvCache));
+    if (!c) { return err("kv: out of memory"); }
+    c->n_layer = n_layer;
+    c->ctx     = ctx;
+    c->kv_dim  = kv_dim;
+    c->n_kv    = n_kv;
+    c->hd      = kv_dim / n_kv;
+    size_t n = (size_t)n_layer * (size_t)ctx * (size_t)kv_dim;
+    c->k = (_Float16 *)calloc(n, sizeof(_Float16));
+    c->v = (_Float16 *)calloc(n, sizeof(_Float16));
+    if (!c->k || !c->v) {
+        free(c->k); free(c->v); free(c);
+        return err("kv: out of memory");
+    }
+    if (g_n_kv == g_kv_cap) {
+        int64_t cap = g_kv_cap ? g_kv_cap * 2 : 8;
+        KvCache **p = (KvCache **)realloc(g_kvs, (size_t)cap * sizeof(*p));
+        if (!p) {
+            free(c->k); free(c->v); free(c);
+            return err("kv: out of memory");
+        }
+        g_kvs = p;
+        g_kv_cap = cap;
+    }
+    g_kvs[g_n_kv] = c;
+    return g_n_kv++;
+}
+
+int64_t aig_gguf_kv_reset(int64_t h) {
+    if (!kv_valid(h)) { return err("kv: bad handle"); }
+    KvCache *c = g_kvs[h];
+    size_t n = (size_t)c->n_layer * (size_t)c->ctx * (size_t)c->kv_dim;
+    memset(c->k, 0, n * sizeof(_Float16));
+    memset(c->v, 0, n * sizeof(_Float16));
+    return 0;
+}
+
+/* Append one position's K/V, both head-major [head][dim] as the projections
+ * wrote them, rounding to f16 on the way into the cache. */
+int64_t aig_gguf_kv_write(int64_t h, int64_t layer, int64_t pos,
+        sl_f32 k, sl_f32 v) {
+    if (!kv_valid(h)) { return err("kv: bad handle"); }
+    KvCache *c = g_kvs[h];
+    if (layer < 0 || layer >= c->n_layer || pos < 0 || pos >= c->ctx) {
+        return err("kv: position out of range");
+    }
+    if (k.len != c->kv_dim || v.len != c->kv_dim) {
+        return err("kv: bad vector");
+    }
+    int64_t layer_base = layer * c->n_kv * c->ctx * c->hd;
+    for (int64_t hh = 0; hh < c->n_kv; hh++) {
+        int64_t row = layer_base + (hh * c->ctx + pos) * c->hd;
+        _Float16 *kr = c->k + row;
+        _Float16 *vr = c->v + row;
+        const float *ks = k.data + hh * c->hd;
+        const float *vs = v.data + hh * c->hd;
+        for (int64_t d = 0; d < c->hd; d++) {
+            kr[d] = (_Float16)ks[d];
+            vr[d] = (_Float16)vs[d];
+        }
+    }
+    return 0;
+}
+
+/* Attention's two hot loops over one head of the cache: scores = K q, and
+ * out += scores V. Goose would read these fine, but its per-element safety
+ * checks cost ~20x; this is the same kind of seam as the projections. The
+ * half-precision loads halve the traffic at long context. */
+int64_t aig_gguf_dots_kv(int64_t h, int64_t layer, int64_t head,
+        sl_f32 q, int64_t rows, sl_f32 dst) {
+    if (!kv_valid(h)) { return err("dots: bad handle"); }
+    KvCache *c = g_kvs[h];
+    int64_t hd = c->hd;
+    if (layer < 0 || layer >= c->n_layer || head < 0 || head >= c->n_kv ||
+            rows < 0 || rows > c->ctx || q.len != hd || dst.len != rows) {
         return err("dots: bad shape");
     }
+    const _Float16 *base = c->k + ((layer * c->n_kv + head) * c->ctx) * hd;
     AIG_PARALLEL(rows, rows * hd, r, {
-        const float *row = k.data + r * hd;
+        const _Float16 *row = base + r * hd;
         const float *x = q.data;
-        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        float sum = 0.0f;
         int64_t d = 0;
-        for (; d + 4 <= hd; d += 4) {
-            s0 += row[d + 0] * x[d + 0];
-            s1 += row[d + 1] * x[d + 1];
-            s2 += row[d + 2] * x[d + 2];
-            s3 += row[d + 3] * x[d + 3];
+#if defined(__aarch64__)
+        float32x4_t a0 = vdupq_n_f32(0.0f);
+        float32x4_t a1 = vdupq_n_f32(0.0f);
+        for (; d + 8 <= hd; d += 8) {
+            float16x8_t hv = vld1q_f16((const float16_t *)(row + d));
+            a0 = vfmaq_f32(a0, vcvt_f32_f16(vget_low_f16(hv)),
+                vld1q_f32(x + d));
+            a1 = vfmaq_f32(a1, vcvt_f32_f16(vget_high_f16(hv)),
+                vld1q_f32(x + d + 4));
         }
-        for (; d < hd; d++) { s0 += row[d] * x[d]; }
-        dst.data[r] = (s0 + s1) + (s2 + s3);
+        float32x4_t as = vaddq_f32(a0, a1);
+        sum = vaddvq_f32(as);
+#else
+        float s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        for (; d + 4 <= hd; d += 4) {
+            sum += (float)row[d + 0] * x[d + 0];
+            s1  += (float)row[d + 1] * x[d + 1];
+            s2  += (float)row[d + 2] * x[d + 2];
+            s3  += (float)row[d + 3] * x[d + 3];
+        }
+        sum = (sum + s1) + (s2 + s3);
+#endif
+        for (; d < hd; d++) { sum += (float)row[d] * x[d]; }
+        dst.data[r] = sum;
     });
     return 0;
 }
 
-int64_t aig_gguf_accum(sl_f32 scores, sl_f32 v, int64_t rows, sl_f32 dst) {
-    int64_t hd = dst.len;
-    if (hd <= 0 || rows < 0 || scores.len != rows || v.len != rows * hd) {
+int64_t aig_gguf_accum_kv(int64_t h, int64_t layer, int64_t head,
+        sl_f32 scores, int64_t rows, sl_f32 dst) {
+    if (!kv_valid(h)) { return err("accum: bad handle"); }
+    KvCache *c = g_kvs[h];
+    int64_t hd = c->hd;
+    if (layer < 0 || layer >= c->n_layer || head < 0 || head >= c->n_kv ||
+            rows < 0 || rows > c->ctx || scores.len != rows || dst.len != hd) {
         return err("accum: bad shape");
     }
-    /* One thread owns a column of the output, so nothing is shared. */
-    AIG_PARALLEL(hd, rows * hd, d, {
+    const _Float16 *base = c->v + ((layer * c->n_kv + head) * c->ctx) * hd;
+    /* One thread owns eight columns of the output, so nothing is shared; the
+     * f16 rows are converted eight lanes at a time and accumulated in f32. */
+    int64_t done = 0;
+#if defined(__aarch64__)
+    int64_t groups = hd / 8;
+    AIG_PARALLEL(groups, rows * hd, g, {
+        int64_t d = g * 8;
+        float32x4_t a0 = vdupq_n_f32(0.0f);
+        float32x4_t a1 = vdupq_n_f32(0.0f);
+        for (int64_t r = 0; r < rows; r++) {
+            float16x8_t hv = vld1q_f16((const float16_t *)(base + r * hd + d));
+            float32x4_t s = vdupq_n_f32(scores.data[r]);
+            a0 = vfmaq_f32(a0, vcvt_f32_f16(vget_low_f16(hv)), s);
+            a1 = vfmaq_f32(a1, vcvt_f32_f16(vget_high_f16(hv)), s);
+        }
+        vst1q_f32(dst.data + d, a0);
+        vst1q_f32(dst.data + d + 4, a1);
+    });
+    done = groups * 8;
+#endif
+    for (int64_t d = done; d < hd; d++) {
         float acc = 0.0f;
         for (int64_t r = 0; r < rows; r++) {
-            acc += scores.data[r] * v.data[r * hd + d];
+            acc += scores.data[r] * (float)base[r * hd + d];
         }
         dst.data[d] = acc;
-    });
+    }
     return 0;
 }
 
 /* ---- open / close ------------------------------------------------------- */
 
 static void free_state(void) {
+    /* The cache belongs to the model that is being replaced: the tensor
+     * handles of the old model already die with this state. */
+    for (int64_t i = 0; i < g_n_kv; i++) {
+        if (g_kvs[i]) {
+            free(g_kvs[i]->k);
+            free(g_kvs[i]->v);
+            free(g_kvs[i]);
+        }
+    }
+    free(g_kvs);         g_kvs = NULL;
+    g_n_kv = g_kv_cap = 0;
     if (g_file && g_fd >= 0) {
         munmap(g_file, (size_t)g_fsize);
     }

@@ -78,8 +78,6 @@ fn forward_into(m: QwenModel&, token: i64, logits: f32[:]) {
 
     for l in cfg.n_layer {
         let lt = m.layers[l];
-        let kbase = m.kv_off + l * 2 * m.ctx * kv_dim;
-        let vbase = kbase + m.ctx * kv_dim;
 
         // --- attention ---
         let nb = l * 2 * ne;
@@ -92,26 +90,16 @@ fn forward_into(m: QwenModel&, token: i64, logits: f32[:]) {
         for head in nkv { rope_head(k, head * hd, half, cos_t, sin_t); }
         for j in ne { q[j] = q[j] * scale; }
 
-        // Head-major cache: one head's rows are contiguous over positions, so
-        // the score pass is a plain matvec instead of one strided dot per
-        // cached position.
-        for head in nkv {
-            for d in hd {
-                mem[kbase + head * m.ctx * hd + pos * hd + d] = k[head * hd + d];
-                mem[vbase + head * m.ctx * hd + pos * hd + d] = v[head * hd + d];
-            }
-        }
+        // Head-major cache in C, f16: one head's rows are contiguous over
+        // positions, so the score pass is a plain matvec.
+        aig_gguf_kv_write(m.kv, l, pos, k, v);
 
         for head in nh {
             let kvh = head / group;
-            aig_gguf_dots(q[head * hd..head * hd + hd],
-                mem[kbase + kvh * m.ctx * hd..
-                    kbase + (kvh * m.ctx + pos + 1) * hd],
+            aig_gguf_dots_kv(m.kv, l, kvh, q[head * hd..head * hd + hd],
                 pos + 1, scores[0..pos + 1]);
             tensor::softmax_in_place_raw(scores[0..pos + 1]);
-            aig_gguf_accum(scores[0..pos + 1],
-                mem[vbase + kvh * m.ctx * hd..
-                    vbase + (kvh * m.ctx + pos + 1) * hd],
+            aig_gguf_accum_kv(m.kv, l, kvh, scores[0..pos + 1],
                 pos + 1, attn[head * hd..head * hd + hd]);
         }
 
@@ -195,8 +183,6 @@ fn forward_batch_into(m: QwenModel&, tokens: const i64[:], chunk: i64,
 
     for l in cfg.n_layer {
         let lt = m.layers[l];
-        let kbase = m.kv_off + l * 2 * m.ctx * kv_dim;
-        let vbase = kbase + m.ctx * kv_dim;
 
         // --- attention ---
         let nb = l * 2 * ne;
@@ -229,28 +215,19 @@ fn forward_batch_into(m: QwenModel&, tokens: const i64[:], chunk: i64,
             for head in nkv { rope_head(kt, head * hd, half, cos_t, sin_t); }
             for j in ne { qt[j] = qt[j] * scale; }
 
-            // append K / V to the head-major cache at position tp
-            for head in nkv {
-                for d in hd {
-                    mem[kbase + head * m.ctx * hd + tp * hd + d] =
-                        kt[head * hd + d];
-                    mem[vbase + head * m.ctx * hd + tp * hd + d] =
-                        v_b[t * kv_dim + head * hd + d];
-                }
-            }
+            // append K / V to the f16 head-major cache at position tp
+            aig_gguf_kv_write(m.kv, l, tp, kt,
+                v_b[t * kv_dim..t * kv_dim + kv_dim]);
 
             // causal attention: token tp sees every cached position including
             // the ones just written by tokens 0..t
             for head in nh {
                 let kvh = head / group;
-                aig_gguf_dots(qt[head * hd..head * hd + hd],
-                    mem[kbase + kvh * m.ctx * hd..
-                        kbase + (kvh * m.ctx + tp + 1) * hd],
+                aig_gguf_dots_kv(m.kv, l, kvh,
+                    qt[head * hd..head * hd + hd],
                     tp + 1, scores[0..tp + 1]);
                 tensor::softmax_in_place_raw(scores[0..tp + 1]);
-                aig_gguf_accum(scores[0..tp + 1],
-                    mem[vbase + kvh * m.ctx * hd..
-                        vbase + (kvh * m.ctx + tp + 1) * hd],
+                aig_gguf_accum_kv(m.kv, l, kvh, scores[0..tp + 1],
                     tp + 1,
                     attn_b[t * ne + head * hd..t * ne + head * hd + hd]);
             }

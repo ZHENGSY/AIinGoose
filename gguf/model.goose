@@ -1,10 +1,10 @@
 // gguf/model.goose -- a Qwen2 checkpoint behind the engine.
 //
 // The weights stay in C, in the quantised form the file was written in: the C
-// kernels expand a block only when a row is multiplied. What Goose owns is the
-// small state that changes per token -- the KV cache and the per-layer RMSNorm
-// scales, both in `mem`, the one growable this struct may hold. Every other
-// field is fixed-size, so the model is an ordinary value.
+// kernels expand a block only when a row is multiplied. The KV cache is C's
+// too, in f16 and referred to by `kv` -- an opaque handle, so the model stays
+// an ordinary value. Goose owns only the per-layer RMSNorm scales, in `mem`,
+// the one growable this struct may hold.
 
 namespace gguf;
 
@@ -34,9 +34,9 @@ struct QwenModel {
     out_w:    i64,
     ctx:      i64,  // the window this model was opened with
     pos:      i64,  // next cache position
-    kv_off:   i64,  // where the KV cache starts in `mem`
+    kv:       i64,  // C-side f16 K/V cache handle
     inv_freq: f32[MAX_HEAD_DIM],
-    mem:      f32[>..],  // norms first, then every K/V row
+    mem:      f32[>..],  // the per-layer norm scales only
 }
 
 fn zero_layer() -> LayerTensors {
@@ -71,7 +71,7 @@ fn load(path: const u8[:], ctx: i64) -> QwenModel {
         cfg:      cfg,
         layers:   [zero_layer(); MAX_LAYERS],
         tok_emb:  0, out_norm: 0, out_w: 0,
-        ctx:      0, pos: 0, kv_off: 0,
+        ctx:      0, pos: 0, kv: -1,
         inv_freq: [0.0; MAX_HEAD_DIM],
         mem:      [],
     };
@@ -108,10 +108,14 @@ fn load(path: const u8[:], ctx: i64) -> QwenModel {
         m.layers[l] = lt;
     }
 
+    // The KV cache lives in C from here on; f16 halves the bytes the attention
+    // pass reads at long context without touching the f32 arithmetic.
+    let kv = aig_gguf_kv_new(cfg.n_layer, m.ctx, cfg.kv_dim, cfg.n_head_kv);
+    if kv < 0 { fail("cannot allocate the KV cache"); }
+    m.kv = kv;
+
     let ne = cfg.n_embd;
-    let kv_row = 2 * cfg.n_layer * m.ctx * cfg.kv_dim;
-    m.kv_off = (2 * cfg.n_layer + 1) * ne;
-    m.mem.resize(m.kv_off + kv_row, 0.0);
+    m.mem.resize((2 * cfg.n_layer + 1) * ne, 0.0);
 
     // Copies of the norm scales: they are read on every token, so keeping them
     // in Goose memory costs 176 KB and saves three C calls per layer.
@@ -138,5 +142,5 @@ fn load(path: const u8[:], ctx: i64) -> QwenModel {
 // Back to an empty context. The weights and the norm copies stay.
 fn reset(m: QwenModel&) {
     m.pos = 0;
-    for i in m.kv_off..m.mem.len { m.mem[i] = 0.0; }
+    if aig_gguf_kv_reset(m.kv) != 0 { fail("cannot reset the KV cache"); }
 }
