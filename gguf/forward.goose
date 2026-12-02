@@ -133,3 +133,152 @@ fn forward_into(m: QwenModel&, token: i64, logits: f32[:]) {
     aig_gguf_linear(m.out_w, -1, h, logits);
     m.pos = pos + 1;
 }
+
+// `chunk` tokens through the full Qwen2 forward. Same output token as if we
+// had called forward_into once per token in order (floating-point grouping
+// inside the batch linear differs slightly from the per-token linear, but the
+// acceptance window cosine >= 0.9999 covers it).
+//
+// Linear layers run as one GEMM each instead of N GEMVs; everything else stays
+// per-token because the RoPE position and the causal mask differ per row.
+fn forward_batch_into(m: QwenModel&, tokens: const i64[:], chunk: i64,
+        logits: f32[:]) {
+    let cfg = m.cfg;
+    let ne = cfg.n_embd;
+    let nf = cfg.n_ff;
+    let hd = cfg.head_dim;
+    let half = hd / 2;
+    let kv_dim = cfg.kv_dim;
+    let nh = cfg.n_head;
+    let nkv = cfg.n_head_kv;
+    let group = nh / nkv;
+    let pos = m.pos;
+
+    if chunk <= 0 || chunk > m.ctx - pos { fail("batch: bad chunk size"); }
+    if logits.len != cfg.n_vocab { fail("batch: logits must hold n_vocab"); }
+    if tokens.len != chunk { fail("batch: tokens length mismatch"); }
+
+    var mem = m.mem[..];
+
+    // Batch scratch: every activation is [chunk, dim] row-major, so token t
+    // lives at offset t * dim. Layout:
+    //   x_b, h_b, q_b, attn_b : chunk * ne   (4 blocks of ne each)
+    //   k_b, v_b              : chunk * kv   (2 blocks of kv_dim)
+    //   g1_b, g3_b            : chunk * nf   (2 blocks of nf)
+    //   out_chunk             : chunk * vocab (one linear's output)
+    //   cos_t, sin_t          : half          (per-token recalc)
+    //   scores                : ctx           (per-token reuse)
+    var scratch: f32[>..] = [];
+    let total = chunk * (4 * ne + 2 * kv_dim + 2 * nf + cfg.n_vocab) + 2 * half + m.ctx;
+    scratch.resize(total, 0.0);
+    var off: i64 = 0;
+    var x_b       = scratch[off..off + chunk * ne];           off += chunk * ne;
+    var h_b       = scratch[off..off + chunk * ne];           off += chunk * ne;
+    var q_b       = scratch[off..off + chunk * ne];           off += chunk * ne;
+    var attn_b    = scratch[off..off + chunk * ne];          off += chunk * ne;
+    var k_b       = scratch[off..off + chunk * kv_dim];       off += chunk * kv_dim;
+    var v_b       = scratch[off..off + chunk * kv_dim];       off += chunk * kv_dim;
+    var g1_b      = scratch[off..off + chunk * nf];           off += chunk * nf;
+    var g3_b      = scratch[off..off + chunk * nf];           off += chunk * nf;
+    var out_chunk = scratch[off..off + chunk * cfg.n_vocab];  off += chunk * cfg.n_vocab;
+    var cos_t     = scratch[off..off + half];                 off += half;
+    var sin_t     = scratch[off..off + half];                 off += half;
+    var scores    = scratch[off..off + m.ctx];
+
+    // token embedding, one call per token (lookup is O(ne), negligible)
+    for t in chunk {
+        aig_gguf_embed(m.tok_emb, tokens[t],
+            x_b[t * ne..t * ne + ne]);
+    }
+
+    let scale: f32 = 1.0 / sqrt(hd as f32);
+
+    for l in cfg.n_layer {
+        let lt = m.layers[l];
+        let kbase = m.kv_off + l * 2 * m.ctx * kv_dim;
+        let vbase = kbase + m.ctx * kv_dim;
+
+        // --- attention ---
+        let nb = l * 2 * ne;
+        tensor::rms_norm_weighted_rows_into_raw(h_b, x_b, mem[nb..nb + ne],
+            ne, cfg.eps);
+
+        // all three attention projections in one shot
+        aig_gguf_linear_batch(lt.wq, lt.bq, h_b, chunk, ne,
+            q_b, ne);
+        aig_gguf_linear_batch(lt.wk, lt.bk, h_b, chunk, ne,
+            k_b, kv_dim);
+        aig_gguf_linear_batch(lt.wv, lt.bv, h_b, chunk, ne,
+            v_b, kv_dim);
+
+        // RoPE + scale + KV write + causal attention, per token in order
+        for t in chunk {
+            let tp = pos + t;
+
+            // rotation for this position
+            for i in half {
+                let a = m.inv_freq[i] * tp;
+                cos_t[i] = cos(a);
+                sin_t[i] = sin(a);
+            }
+
+            var qt = q_b[t * ne..t * ne + ne];
+            var kt = k_b[t * kv_dim..t * kv_dim + kv_dim];
+
+            for head in nh { rope_head(qt, head * hd, half, cos_t, sin_t); }
+            for head in nkv { rope_head(kt, head * hd, half, cos_t, sin_t); }
+            for j in ne { qt[j] = qt[j] * scale; }
+
+            // append K / V to the head-major cache at position tp
+            for head in nkv {
+                for d in hd {
+                    mem[kbase + head * m.ctx * hd + tp * hd + d] =
+                        kt[head * hd + d];
+                    mem[vbase + head * m.ctx * hd + tp * hd + d] =
+                        v_b[t * kv_dim + head * hd + d];
+                }
+            }
+
+            // causal attention: token tp sees every cached position including
+            // the ones just written by tokens 0..t
+            for head in nh {
+                let kvh = head / group;
+                aig_gguf_dots(qt[head * hd..head * hd + hd],
+                    mem[kbase + kvh * m.ctx * hd..
+                        kbase + (kvh * m.ctx + tp + 1) * hd],
+                    tp + 1, scores[0..tp + 1]);
+                tensor::softmax_in_place_raw(scores[0..tp + 1]);
+                aig_gguf_accum(scores[0..tp + 1],
+                    mem[vbase + kvh * m.ctx * hd..
+                        vbase + (kvh * m.ctx + tp + 1) * hd],
+                    tp + 1,
+                    attn_b[t * ne + head * hd..t * ne + head * hd + hd]);
+            }
+        }
+
+        // attention output projection over the whole chunk
+        aig_gguf_linear_batch(lt.wo, -1, attn_b, chunk, ne, h_b, ne);
+        tensor::add_in_place_raw(x_b, h_b);
+
+        // --- SwiGLU feed-forward ---
+        let fb = nb + ne;
+        tensor::rms_norm_weighted_rows_into_raw(h_b, x_b, mem[fb..fb + ne],
+            ne, cfg.eps);
+        aig_gguf_linear_batch(lt.w1, -1, h_b, chunk, ne, g1_b, nf);
+        aig_gguf_linear_batch(lt.w3, -1, h_b, chunk, ne, g3_b, nf);
+        tensor::silu_mul_into_raw(g1_b, g1_b, g3_b);
+        aig_gguf_linear_batch(lt.w2, -1, g1_b, chunk, nf, h_b, ne);
+        tensor::add_in_place_raw(x_b, h_b);
+    }
+
+    let ob = 2 * cfg.n_layer * ne;
+    tensor::rms_norm_weighted_rows_into_raw(h_b, x_b, mem[ob..ob + ne],
+        ne, cfg.eps);
+    // output head writes the full chunk's logits into out_chunk ([chunk, vocab]).
+    aig_gguf_linear_batch(m.out_w, -1, h_b, chunk, ne,
+        out_chunk[..], cfg.n_vocab);
+    // caller wants the last position's logits.
+    var last = out_chunk[(chunk - 1) * cfg.n_vocab..chunk * cfg.n_vocab];
+    for i in cfg.n_vocab { logits[i] = last[i]; }
+    m.pos = pos + chunk;
+}

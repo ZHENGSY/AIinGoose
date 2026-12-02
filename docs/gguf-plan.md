@@ -56,7 +56,7 @@ reports about 180 tok/s generation for the same file.
 | P0 threads | **done** | 21.4 → 32.8 tok/s short context; prefill 17.9 → 28.5 tok/s; logits bit-identical |
 | P1 quantised weights | **done** | 2.5 GB → 468 MB; decode unchanged (31.5 / 22.5 / 18.1 tok/s); logits cosine 0.99952 |
 | P1b SIMD dots | **done** | decode 31.5 → 64.8 tok/s, prefill 32.9 → 69.1 tok/s; same top-1, cosine 0.9997 against the scalar path |
-| P2 batched prefill | **next** | target TTFT under 5 s for 1 K tokens |
+| P2 batched prefill | **code landed, awaiting model** | forward_batch_into + aig_gguf_linear_batch; correctness gate: same last-position logits as the per-token path (cosine ≥ 0.9999); model not currently mounted |
 | P3 mmap | planned | target load under 50 ms |
 | P4 KV f16 | planned | target half the cache |
 | P5 coverage | planned | Q4_0 / Q5_K / Q2_K, Llama, Gemma |
@@ -192,6 +192,69 @@ Keep the single-token path for decode.
 *Buys:* an order of magnitude on TTFT; the 1 K prompt should drop from 26 s to
 a few seconds. *Accept:* the same last-position logits as the token-at-a-time
 path (bit-close, cosine ≥ 0.9999).
+
+**Design.**
+
+Only the linear layers batch: attention stays per-token (each query has a
+different causal mask and the RoPE position differs). The bottleneck is six
+projections per layer — Wq/Wk/Wv/Wo in attention, W1/W3/W2 in SwiGLU — and
+each one takes the same weight matrix times a fresh activation vector, so
+combining N vectors into a [N, in] block amortises the quantise pass and the
+dispatch overhead and keeps the weight matrix hot in cache across all N dots.
+
+- **C seam.** Add two new C exports in `gguf/src/gguf.c`:
+  - `quantize_q8_batch(float *x, int64_t batch, int64_t stride, int64_t cols,
+       int8_t *qx_out, float *qdx_out, int32_t *qsum_out)` — one Q8_0 scale
+    per 32 values per token, so `qx_out[batch * cols]` and `qdx_out[batch * cols / 32]`.
+  - `int64_t aig_gguf_linear_batch(h, bh, x_data, int64_t batch, int64_t x_stride,
+       dst_data, int64_t dst_stride)` — resolves the tensor type the same way as
+    `aig_gguf_linear`, batch-quantises `x`, then for each weight row runs the
+    type-specific dot against every one of the N token vectors. Parallel over
+    weight rows with `AIG_PARALLEL`; the work grows to `rows * cols * batch`
+    so the GCD chunking triggers reliably.
+
+- **Buffers.** The current single-token buffers (`g_qx[cols]`, `g_qdx[cols/32]`,
+  `g_qsum[cols/32]`) hold only one activation. Add batch variants
+  `g_qx_b[B * cols]`, `g_qdx_b[B * cols / 32]`, `g_qsum_b[B * cols / 32]` that
+  `ensure_batch(B, cols)` allocates on demand; both live for the process.
+
+- **Forward path.** Add `forward_batch_into(m, tokens, chunk, logits_last)` in
+  `forward.goose`. The scratch is `[chunk * dim]` laid out so token t's row is
+  at `t * dim` (stride = dim):
+  - Embedding: `chunk` calls to `aig_gguf_embed`.
+  - Per layer:
+    - Attention: RMSNorm over `chunk` rows (Goose loop), Wq/Wk/Wv batch linear
+      → `[chunk, ne]`, RoPE per token, K/V written per token to the cache.
+    - Attention dots + softmax + accum: per token. Causal mask means each token
+      sees `pos + 1` K rows — the same `aig_gguf_dots`/`aig_gguf_accum` with a
+      per-token slice of the K cache.
+    - Feed-forward: RMSNorm over `chunk` rows, W1/W3 batch linear → `[chunk, nf]`,
+      `silu(g1) * g3` per row (Goose loop), W2 batch linear.
+  - Final norm → output batch linear → `[chunk, n_vocab]`; the caller takes
+    `logits_last = out[chunk - 1]`.
+
+- **Chunk size.** 64 is the first guess — big enough that the GEMM shape
+  dominates the quantise cost (64 K MACs per row vs ~1 K work for quantise),
+  small enough that the per-token attention work stays modest. Tune after.
+
+- **Caller.** The decode loop (CLI, tests) splits the prefill tokens into
+  `ceil(prompt_len / 64)` chunks, calls `forward_batch_into` per chunk, then
+  falls back to `forward_into` per decode token. The single-token path stays
+  untouched — every check that currently passes must still pass unchanged.
+
+**Expected gain.** Linear layers drop from `6 * layer_count * N` kernel calls
+to `6 * layer_count * ceil(N/64)`. At N = 1024 that is a ~16× reduction in
+kernel-entry overhead. The weight matrix [4864, 896] stays hot for the whole
+chunk instead of being reloaded per token. Attention is unchanged, so the
+speedup will flatten once the chunk is done and attention becomes the new
+bottleneck — but TTFT for 1 K tokens should fall from 26 s to well under 10 s.
+
+**Acceptance.**
+- A new Goose test: call `forward_into` once per token vs `forward_batch_into`
+  on the same sequence; last-position logits within cosine 0.9999, same top-1.
+- The same llama.cpp reference comparison: top-1 identical, cosine ≥ 0.999.
+- `tests/run.sh` all green (including the gguf checks once the model is
+  available).
 
 ### P3 — map instead of copy
 

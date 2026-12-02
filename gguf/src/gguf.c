@@ -903,7 +903,8 @@ static float dot_f16_row(const uint8_t *row, const float *x, int64_t n) {
 }
 
 /* Q5_0 row: f16 d, 5-bit values (4 low bits in qs, the high bit in qh). */
-static float dot_q5_0_row(const uint8_t *row, int64_t cols) {
+static float dot_q5_0_row(const uint8_t *row, int64_t cols,
+        const int8_t *qx, const float *qdx) {
     float y = 0.0f;
 #if defined(__ARM_FEATURE_DOTPROD) && !defined(AIG_SCALAR_Q5)
     const int32x4_t zero = vdupq_n_s32(0);
@@ -913,7 +914,7 @@ static float dot_q5_0_row(const uint8_t *row, int64_t cols) {
         const uint8_t *p = row + b * 22;
         float d = f16_to_f32((uint16_t)(p[0] | (p[1] << 8)));
         const uint8_t *qs = p + 6;
-        const int8_t *x = g_qx + b * 32;
+        const int8_t *x = qx + b * 32;
         uint8x16_t qsv = vld1q_u8(qs);
         uint8x16_t lo = vandq_u8(qsv, nib);
         uint8x16_t hi = vshrq_n_u8(qsv, 4);
@@ -925,7 +926,7 @@ static float dot_q5_0_row(const uint8_t *row, int64_t cols) {
         int8x16_t v1 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(hi, h1)), off16);
         int32x4_t s = vdotq_s32(zero, v0, vld1q_s8(x));
         s = vdotq_s32(s, v1, vld1q_s8(x + 16));
-        y += g_qdx[b] * d * (float)vaddvq_s32(s);
+        y += qdx[b] * d * (float)vaddvq_s32(s);
     }
 #else
     for (int64_t b = 0; b < cols / 32; b++) {
@@ -940,16 +941,17 @@ static float dot_q5_0_row(const uint8_t *row, int64_t cols) {
             int xh1 = (int)((qh >> (j + 12)) & 0x10);
             int q0 = (int)((qs[j] & 0x0F) | xh0) - 16;
             int q1 = (int)((qs[j] >> 4) | xh1) - 16;
-            sum += q0 * (int)g_qx[b * 32 + j] +
-                q1 * (int)g_qx[b * 32 + j + 16];
+            sum += q0 * (int)qx[b * 32 + j] +
+                q1 * (int)qx[b * 32 + j + 16];
         }
-        y += g_qdx[b] * d * (float)sum;
+        y += qdx[b] * d * (float)sum;
     }
 #endif
     return y;
 }
 
-static float dot_q8_0_row(const uint8_t *row, int64_t cols) {
+static float dot_q8_0_row(const uint8_t *row, int64_t cols,
+        const int8_t *qx, const float *qdx) {
     float y = 0.0f;
 #if defined(__ARM_FEATURE_DOTPROD) && !defined(AIG_SCALAR_Q8)
     const int32x4_t zero = vdupq_n_s32(0);
@@ -957,10 +959,10 @@ static float dot_q8_0_row(const uint8_t *row, int64_t cols) {
         const uint8_t *p = row + b * 34;
         float d = f16_to_f32((uint16_t)(p[0] | (p[1] << 8)));
         const int8_t *qs = (const int8_t *)(p + 2);
-        const int8_t *x = g_qx + b * 32;
+        const int8_t *x = qx + b * 32;
         int32x4_t s = vdotq_s32(zero, vld1q_s8(qs), vld1q_s8(x));
         s = vdotq_s32(s, vld1q_s8(qs + 16), vld1q_s8(x + 16));
-        y += g_qdx[b] * d * (float)vaddvq_s32(s);
+        y += qdx[b] * d * (float)vaddvq_s32(s);
     }
 #else
     for (int64_t b = 0; b < cols / 32; b++) {
@@ -969,9 +971,9 @@ static float dot_q8_0_row(const uint8_t *row, int64_t cols) {
         const int8_t *qs = (const int8_t *)(p + 2);
         int32_t sum = 0;
         for (int j = 0; j < 32; j++) {
-            sum += (int)qs[j] * (int)g_qx[b * 32 + j];
+            sum += (int)qs[j] * (int)qx[b * 32 + j];
         }
-        y += g_qdx[b] * d * (float)sum;
+        y += qdx[b] * d * (float)sum;
     }
 #endif
     return y;
@@ -979,7 +981,8 @@ static float dot_q8_0_row(const uint8_t *row, int64_t cols) {
 
 /* Q4_K row: 256 values per super-block, 6-bit scales and mins, 4-bit values.
  * The value is d*sc*q - dmin*m, so the dot is d*sc*sum(q*qx) - dmin*m*sum(qx). */
-static float dot_q4_K_row(const uint8_t *row, int64_t cols) {
+static float dot_q4_K_row(const uint8_t *row, int64_t cols,
+        const int8_t *qx, const float *qdx, const int32_t *qsum) {
     float y = 0.0f;
     for (int64_t blk = 0; blk < cols / 256; blk++) {
         const uint8_t *b = row + blk * 144;
@@ -994,19 +997,19 @@ static float dot_q4_K_row(const uint8_t *row, int64_t cols) {
             int32_t s0 = 0, s1 = 0;
             get_scale_min_k4(is + 0, scales, &sc, &mm);
             for (int l = 0; l < 32; l++) {
-                s0 += (int)(q[l] & 0x0F) * (int)g_qx[o + j + l];
+                s0 += (int)(q[l] & 0x0F) * (int)qx[o + j + l];
             }
             int64_t g0 = (o + j) / 32;
-            y += g_qdx[g0] * (d * (float)sc * (float)s0 -
-                dmin * (float)mm * (float)g_qsum[g0]);
+            y += qdx[g0] * (d * (float)sc * (float)s0 -
+                dmin * (float)mm * (float)qsum[g0]);
 
             get_scale_min_k4(is + 1, scales, &sc, &mm);
             for (int l = 0; l < 32; l++) {
-                s1 += (int)(q[l] >> 4) * (int)g_qx[o + j + 32 + l];
+                s1 += (int)(q[l] >> 4) * (int)qx[o + j + 32 + l];
             }
             int64_t g1 = (o + j + 32) / 32;
-            y += g_qdx[g1] * (d * (float)sc * (float)s1 -
-                dmin * (float)mm * (float)g_qsum[g1]);
+            y += qdx[g1] * (d * (float)sc * (float)s1 -
+                dmin * (float)mm * (float)qsum[g1]);
 
             q += 32; is += 2;
         }
@@ -1015,7 +1018,8 @@ static float dot_q4_K_row(const uint8_t *row, int64_t cols) {
 }
 
 /* Q6_K row: 256 values, 4-bit lows plus 2-bit highs, 16 int8 scales, f16 d. */
-static float dot_q6_K_row(const uint8_t *row, int64_t cols) {
+static float dot_q6_K_row(const uint8_t *row, int64_t cols,
+        const int8_t *qx, const float *qdx) {
     float y = 0.0f;
 #if defined(__ARM_FEATURE_DOTPROD) && !defined(AIG_SCALAR_Q6)
     const int32x4_t zero = vdupq_n_s32(0);
@@ -1047,7 +1051,7 @@ static float dot_q6_K_row(const uint8_t *row, int64_t cols) {
                 uint8x16_t e = vorrq_u8(vshrq_n_u8(ql1, 4), vandq_u8(qhv, m30));
                 uint8x16_t f = vorrq_u8(vshrq_n_u8(ql2, 4),
                     vandq_u8(vshrq_n_u8(qhv, 2), m30));
-                const int8_t *x = g_qx + base + off;
+                const int8_t *x = qx + base + off;
                 isum[h + 0] = vaddvq_s32(vdotq_s32(zero,
                     vsubq_s8(vreinterpretq_s8_u8(a), off32), vld1q_s8(x)));
                 isum[h + 2] = vaddvq_s32(vdotq_s32(zero,
@@ -1059,7 +1063,7 @@ static float dot_q6_K_row(const uint8_t *row, int64_t cols) {
             }
             for (int g = 0; g < 8; g++) {
                 int64_t pos = base + g * 16;
-                y += g_qdx[pos / 32] * d * (float)sch[g] * (float)isum[g];
+                y += qdx[pos / 32] * d * (float)sch[g] * (float)isum[g];
             }
         }
     }
@@ -1083,14 +1087,14 @@ static float dot_q6_K_row(const uint8_t *row, int64_t cols) {
                 int q2 = (int)((qlh[l + 32] & 0xF) | (((qhh[l] >> 2) & 3) << 4)) - 32;
                 int q3 = (int)((qlh[l + 0] >> 4) | (((qhh[l] >> 4) & 3) << 4)) - 32;
                 int q4 = (int)((qlh[l + 32] >> 4) | (((qhh[l] >> 6) & 3) << 4)) - 32;
-                isum[g + 0] += q1 * (int)g_qx[base + l];
-                isum[g + 2] += q2 * (int)g_qx[base + 32 + l];
-                isum[g + 4] += q3 * (int)g_qx[base + 64 + l];
-                isum[g + 6] += q4 * (int)g_qx[base + 96 + l];
+                isum[g + 0] += q1 * (int)qx[base + l];
+                isum[g + 2] += q2 * (int)qx[base + 32 + l];
+                isum[g + 4] += q3 * (int)qx[base + 64 + l];
+                isum[g + 6] += q4 * (int)qx[base + 96 + l];
             }
             for (int g = 0; g < 8; g++) {
                 int64_t pos = base + g * 16;
-                y += g_qdx[pos / 32] * d * (float)sch[g] * (float)isum[g];
+                y += qdx[pos / 32] * d * (float)sch[g] * (float)isum[g];
             }
         }
     }
@@ -1133,13 +1137,130 @@ int64_t aig_gguf_linear(int64_t h, int64_t bh, sl_f32 x, sl_f32 dst) {
         switch (type) {
             case GGUF_F32: s = dot_f32_row((const float *)row, xp, cols); break;
             case GGUF_F16: s = dot_f16_row(row, xp, cols); break;
-            case GGUF_Q5_0: s = dot_q5_0_row(row, cols); break;
-            case GGUF_Q8_0: s = dot_q8_0_row(row, cols); break;
-            case GGUF_Q4_K: s = dot_q4_K_row(row, cols); break;
-            case GGUF_Q6_K: s = dot_q6_K_row(row, cols); break;
+            case GGUF_Q5_0: s = dot_q5_0_row(row, cols, g_qx, g_qdx); break;
+            case GGUF_Q8_0: s = dot_q8_0_row(row, cols, g_qx, g_qdx); break;
+            case GGUF_Q4_K: s = dot_q4_K_row(row, cols, g_qx, g_qdx, g_qsum); break;
+            case GGUF_Q6_K: s = dot_q6_K_row(row, cols, g_qx, g_qdx); break;
             default: s = 0.0f; break;
         }
         out[r] = s + (bias ? bias[r] : 0.0f);
+    });
+    return 0;
+}
+
+/* ---- batch quantisation and batched linear ----------------------------- */
+
+static int8_t  *g_qx_b;    /* [g_qcap_b]      quantised activations, one row per token */
+static float   *g_qdx_b;   /* [g_qcap_b / 32] per-token scales */
+static int32_t *g_qsum_b;  /* [g_qcap_b / 32] per-token block sums (for Q4_K) */
+static int64_t  g_qcap_b;
+
+static int ensure_batch(int64_t batch, int64_t cols) {
+    int64_t need = batch * cols;
+    if (need <= g_qcap_b) { return 1; }
+    int8_t *qx = (int8_t *)malloc((size_t)need);
+    float *dx = (float *)malloc((size_t)(need / 32) * sizeof(float));
+    int32_t *bs = (int32_t *)malloc((size_t)(need / 32) * sizeof(int32_t));
+    if (!qx || !dx || !bs) {
+        free(qx); free(dx); free(bs);
+        return 0;
+    }
+    free(g_qx_b); free(g_qdx_b); free(g_qsum_b);
+    g_qx_b = qx; g_qdx_b = dx; g_qsum_b = bs; g_qcap_b = need;
+    return 1;
+}
+
+static void quantize_q8_batch(const float *x, int64_t batch, int64_t stride,
+        int64_t cols) {
+    for (int64_t t = 0; t < batch; t++) {
+        const float *row = x + t * stride;
+        int8_t *qx_row = g_qx_b + t * cols;
+        float *qdx_row = g_qdx_b + t * (cols / 32);
+        int32_t *qsum_row = g_qsum_b + t * (cols / 32);
+        for (int64_t b = 0; b < cols / 32; b++) {
+            const float *xb = row + b * 32;
+            float amax = 0.0f;
+            for (int i = 0; i < 32; i++) {
+                float a = fabsf(xb[i]);
+                if (a > amax) { amax = a; }
+            }
+            float d = amax / 127.0f;
+            float id = d > 0.0f ? 1.0f / d : 0.0f;
+            int32_t sum = 0;
+            for (int i = 0; i < 32; i++) {
+                int q = (int)roundf(xb[i] * id);
+                if (q > 127) { q = 127; }
+                if (q < -127) { q = -127; }
+                qx_row[b * 32 + i] = (int8_t)q;
+                sum += q;
+            }
+            qdx_row[b] = d;
+            qsum_row[b] = sum;
+        }
+    }
+}
+
+int64_t aig_gguf_linear_batch(int64_t h, int64_t bh, const float *x_data,
+        int64_t batch, int64_t x_stride, float *dst_data, int64_t dst_stride) {
+    if (!g_open || h < 0 || h >= g_nt) { return err("linear_batch: bad tensor"); }
+    if (batch <= 0) { return err("linear_batch: batch must be positive"); }
+    const Tensor *t = &g_ts[h];
+    if (t->nd < 1 || t->nd > 2) { return err("linear_batch: rank"); }
+    int64_t cols = (int64_t)t->dims[0];
+    int64_t rows = t->nd == 2 ? (int64_t)t->dims[1] : 1;
+    int64_t rb = row_bytes(t->type, cols);
+    if (rb < 0) { return err("linear_batch: unsupported type or width"); }
+
+    const float *bias = NULL;
+    if (bh >= 0) {
+        if (bh >= g_nt) { return err("linear_batch: bad bias"); }
+        const Tensor *bt = &g_ts[bh];
+        if (bt->type != GGUF_F32 || bt->ne != rows) {
+            return err("linear_batch: bias must be f32 and match the rows");
+        }
+        bias = (const float *)bt->data;
+    }
+
+    if (t->type != GGUF_F32 && t->type != GGUF_F16) {
+        if (!ensure_batch(batch, cols)) { return err("linear_batch: out of memory"); }
+        quantize_q8_batch(x_data, batch, x_stride, cols);
+    }
+
+    const uint8_t *wbase = t->data;
+    uint32_t type = t->type;
+
+    AIG_PARALLEL(rows, rows * cols * batch, r, {
+        const uint8_t *row = wbase + (size_t)r * rb;
+        for (int64_t t = 0; t < batch; t++) {
+            float s;
+            switch (type) {
+                case GGUF_F32:
+                    s = dot_f32_row((const float *)row, x_data + t * x_stride, cols);
+                    break;
+                case GGUF_F16:
+                    s = dot_f16_row(row, x_data + t * x_stride, cols);
+                    break;
+                case GGUF_Q5_0:
+                    s = dot_q5_0_row(row, cols,
+                        g_qx_b + t * cols, g_qdx_b + t * (cols / 32));
+                    break;
+                case GGUF_Q8_0:
+                    s = dot_q8_0_row(row, cols,
+                        g_qx_b + t * cols, g_qdx_b + t * (cols / 32));
+                    break;
+                case GGUF_Q4_K:
+                    s = dot_q4_K_row(row, cols,
+                        g_qx_b + t * cols, g_qdx_b + t * (cols / 32),
+                        g_qsum_b + t * (cols / 32));
+                    break;
+                case GGUF_Q6_K:
+                    s = dot_q6_K_row(row, cols,
+                        g_qx_b + t * cols, g_qdx_b + t * (cols / 32));
+                    break;
+                default: s = 0.0f; break;
+            }
+            dst_data[t * dst_stride + r] = s + (bias ? bias[r] : 0.0f);
+        }
     });
     return 0;
 }
@@ -1227,6 +1348,10 @@ static void free_state(void) {
     free(g_qdx);         g_qdx = NULL;
     free(g_qsum);        g_qsum = NULL;
     g_qcap = 0;
+    free(g_qx_b);        g_qx_b = NULL;
+    free(g_qdx_b);       g_qdx_b = NULL;
+    free(g_qsum_b);      g_qsum_b = NULL;
+    g_qcap_b = 0;
     free(g_vocab);       g_vocab = NULL;
     free(g_tok_off);     g_tok_off = NULL;
     free(g_tok_len);     g_tok_len = NULL;

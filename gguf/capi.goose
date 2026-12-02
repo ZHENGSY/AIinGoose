@@ -42,6 +42,7 @@ extern fn aig_gguf_config(out: Config&) -> i64;
 extern fn aig_gguf_global(role: i64) -> i64;
 extern fn aig_gguf_layer(layer: i64, role: i64) -> i64;
 extern fn aig_gguf_linear(h: i64, bh: i64, x: const f32[:], dst: f32[:]) -> i64;
+extern fn aig_gguf_linear_batch(h: i64, bh: i64, x: const f32[:], batch: i64, x_stride: i64, dst: f32[:], dst_stride: i64) -> i64;
 extern fn aig_gguf_copy(h: i64, dst: f32[:]) -> i64;
 extern fn aig_gguf_embed(h: i64, token: i64, dst: f32[:]) -> i64;
 extern fn aig_gguf_dots(q: const f32[:], k: const f32[:], rows: i64, dst: f32[:]) -> i64;
