@@ -231,8 +231,9 @@ goose run tests/linear_cmp.goose -- MODEL.gguf   # 控制变量对比
 
 ## 当前状态
 
-- 分支：`main`，ahead of `origin/main` by **4 commits**（P4 代码 + P4 文档 + P5 代码 + P5 文档），尚未 push。
+- 分支：`main`，ahead of `origin/main` by **5 commits**（P4 代码 + P4 文档 + P5 代码 + P5 文档 + 扩展范围分析），尚未 push。
 - 工作区干净。
+- 新增 [docs/gguf-coverage.md](docs/gguf-coverage.md)：新架构/新量化的分级估算，以及 C seam 的逐段清单。
 - 模型：`/Volumes/aiModel/LLModels/aigoose-models/qwen2.5-0.5b-instruct-q4_k_m.gguf` (469MB, Q4_K_M)。
   卷在 P5 期间掉线过，现已恢复；`~/.cache/aigoose-models/` 里的 fallback 已换回同一份
   文件（sha256 `74a4da8c…`，469MB），不再是 Q5_K_M 的替身。
@@ -254,8 +255,18 @@ goose run tests/linear_cmp.goose -- MODEL.gguf   # 控制变量对比
 ### P7 serving
 流式输出、HTTP API、continuous batching。在 Metal 之后更合理。
 
+### 扩展范围与 C seam
+新增的 [docs/gguf-coverage.md](docs/gguf-coverage.md) 记录了支持新 GGUF 的分级估算
+和 C seam 的逐段清单。要点：
+- “任意最新 GGUF” 是数周到数月；M1（Llama 3.x / Qwen3 dense / Gemma 3）约 1–2 周，
+  MoE / MLA / 多模态是另外的项目。
+- 产品里只有 **1 个 C 文件**（2364 行）：约 950 行是热循环，约 1400 行是解析、分词、
+  dequant 等一次性代码，理论上可以搬回 Goose。热循环不建议动：标量 C 31.5 →
+  NEON 64.8 → f16 KV 75.6 tok/s。
+- tokenizer 和 chat template 不是“基本一样”的小改动：分词器写死 Qwen2 正则，
+  template 写死在 CLI；这是 M1 里最容易低估的部分。
+
 ### 其他
-- Qwen2 decoder-only 之外，支持 Llama / Gemma forward（基本一样，小改动）
 - attention 仍按 head 逐个调用 C：下一步可以把所有 head 的 QK/AV 合批，减少 14×24 次调用
 - speculative decoding（draft + target）
 

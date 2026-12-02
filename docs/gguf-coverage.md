@@ -1,0 +1,218 @@
+# GGUF coverage and the C seam
+
+A scope note, written after P5 (`acdf484`). It answers two questions:
+
+1. What does it take for this engine to load the newer GGUF checkpoints?
+2. The project is meant to be Goose-first — is the C file all necessary?
+
+The effort labels below are estimates for *this* codebase, not measurements.
+The line counts are measured; the section boundaries refer to `gguf/src/gguf.c`
+at `acdf484`.
+
+## 1. The container is not the problem
+
+GGUF as a container is stable. A new model arrives with:
+
+- a new `general.architecture` value,
+- new `<arch>.*` configuration keys,
+- different or extra tensors,
+- a different tokenizer and chat template,
+- sometimes new quant block types.
+
+So the work is per family, not in the reader. The parser, the mmap store, the
+tensor table and the vocabulary lookup are reusable as they are.
+
+## 2. Architecture matrix
+
+`gguf/forward.goose` is 120 lines of decoder block: RMSNorm, NeoX RoPE,
+grouped-query attention, SwiGLU, residuals. The family delta is what matters.
+
+| family | what differs from Qwen2 | size |
+|---|---|---|
+| **Llama 3.x** | no Q/K/V biases; `llama.*` config keys; Llama BPE pre-tokeniser; RoPE base | **S** |
+| **Qwen3 dense** | Qwen2 + per-head `q_norm` / `k_norm`; no biases; YaRN on some sizes | **S–M** |
+| **Phi-4** | close to Llama; partial RoPE (`partial_rotary_factor`) | **S–M** |
+| **Gemma 3** | embedding scale `sqrt(hidden)`; QK-norm; 5:1 local/global sliding window; GeGLU; logit softcap; SentencePiece | **M** |
+| **Mistral / Mixtral** | sliding window; MoE routing (Mixtral) | **M–L** |
+| **gpt-oss** | MoE; sliding window; YaRN; MXFP4 | **L** |
+| **DeepSeek V2/V3/R1** | MLA latent KV cache; shared-expert MoE; YaRN; FP8 | **L** |
+| **Llama 4** | MoE; iRoPE; multimodal variants | **L** |
+| **Multimodal** (Qwen2-VL, Gemma 3 vision) | vision tower + projector, image preprocessing | **out of scope** |
+
+Rough scale: S ≈ 1–2 days, M ≈ 3–7 days, L ≈ 2–4 weeks.
+
+Two observations:
+
+- **Llama 3.x is small** because the forward body is already the same
+  architecture. The loader does not require bias tensors, and
+  `aig_gguf_linear` already treats a negative bias handle as "none", so the
+  matrix path would work as written. The real work is the architecture gate,
+  the config keys and the tokenizer.
+- **The tokenizer is the hidden cost.** The C pre-tokeniser is Qwen2's regex
+  (`gguf.c:402`), and `tokenizer.ggml.model` / `tokenizer.ggml.pre` are not
+  consulted. Llama 3's BPE regex and Gemma's SentencePiece both need a second
+  path. The chat template is also hard-coded in `cli/main.goose:150` instead
+  of read from `tokenizer.chat_template` (a Jinja subset).
+
+## 3. Subsystem checklist
+
+| # | change | where |
+|---|---|---|
+| 1 | accept more than `qwen2` | `gguf.c:2163` |
+| 2 | read `<arch>.*` config keys | `gguf.c:2158`, `Config` in `capi.goose:18` |
+| 3 | per-family tensor roles | `gguf.c:1019`, `model.goose:89` |
+| 4 | optional tensors (bias, QK-norm, experts) | `model.goose:51` |
+| 5 | forward deltas: RoPE scaling, sliding window, softcap, GeGLU, MoE | `forward.goose:20,32,97,109` |
+| 6 | tokenizer variants (BPE regex, SentencePiece, byte fallback) | `gguf.c:269-653` |
+| 7 | chat template from metadata (Jinja subset) | `cli/main.goose:150` |
+| 8 | new quant types | `type_supported`, `gguf.c:985` |
+| 9 | raise `MAX_LAYERS` / `MAX_HEAD_DIM` | `model.goose:15-16,63` |
+
+Current hard limits: 64 layers (`MAX_LAYERS`), `head_dim ≤ 256`
+(`MAX_HEAD_DIM` is half a head), `n_embd % n_head == 0`,
+`n_head % n_head_kv == 0`, one open model at a time. Some current large models
+exceed the layer limit (Qwen3-235B has 94); raising it is trivial, the
+optional-tensor work is not.
+
+## 4. Quantisation gap
+
+The 12 supported block types cover most Q4/Q5/Q6/Q8 files. Missing types that
+appear in newer releases:
+
+| type | notes | size |
+|---|---|---|
+| BF16 | common for norms/output in some conversions | S |
+| Q8_K | mostly an intermediate in llama.cpp, occasionally stored | S |
+| MXFP4 | gpt-oss and other recent releases | S |
+| IQ4_NL / IQ4_XS | 4-bit non-linear; IQ4_NL needs a 16-entry table | S–M |
+| IQ1/IQ2/IQ3 family | grid/codebook tables from ggml; careful validation | M–L |
+| TQ1_0 / TQ2_0 | ternary; simple but another block layout | S–M |
+
+Adding a type is mechanical once the reference dequantiser is in hand: one
+`deq_*`, one `dot_*_row`, and the three dispatch tables. IQ is the exception:
+it carries lookup grids rather than a per-block scale only.
+
+## 5. Staged plan
+
+**M1 — mainstream text models (1–2 weeks).** Llama 3.x, Qwen3 dense, Gemma 3.
+Add: optional bias handling (already tolerated), per-head QK-norm, RoPE
+scaling metadata, sliding-window mask, GeGLU, SentencePiece, a Jinja subset,
+and `tokenizer.ggml.pre`. *Accept:* a small model per family matches
+llama.cpp's greedy output and logits cosine ≥ 0.999.
+
+**M2 — MoE and modern quants (2–4 weeks).** Expert tensors and top-k routing,
+shared experts, IQ4/IQ2/IQ3 and MXFP4, full sliding-window patterns.
+Covers Mixtral, Qwen3-MoE and gpt-oss.
+
+**M3 — separate projects.** DeepSeek MLA/FP8, Llama 4 iRoPE, multimodal.
+These are not extensions of the Qwen2 forward; they are new attention or new
+input pipelines.
+
+"Any latest GGUF" is therefore not a small change: it is the model layer of
+llama.cpp, family by family. "Most popular text GGUF" is a bounded M1.
+
+## 6. The C seam
+
+### 6.1 Inventory
+
+There is one product C file, not many:
+
+| part | file | lines |
+|---|---|---|
+| GGUF reader, tokenizer, quantised kernels, KV cache | `gguf/src/gguf.c` | 2364 |
+| test host for the exported Goose kernels | `tests/ffi_main.c` | 62 |
+| everything else | `gguf/`, `tensor/`, `engine/`, `facilities/`, `cli/` | ≈ 2964 Goose |
+
+`gguf.build` names one source: `c_sources = ["src/gguf.c"]`, plus the compile
+flags.
+
+### 6.2 What is in the file
+
+| section | lines | per-token hot? | could move to Goose |
+|---|---|---|---|
+| state, config, ABI, little-endian reader | 268 | no | yes |
+| tokenizer + BPE hash tables | 385 | no | yes |
+| dequantisers | 343 | mostly no (load-time, embedding row) | yes |
+| tensor lookup | 44 | no | yes |
+| quantised row dots | 571 | **yes** | no |
+| single-token linear glue | 52 | **yes** | no |
+| batched linear + activation quantisation | 145 | **yes** (prefill) | no |
+| copy / embed | 33 | embed only | mostly |
+| f16 KV cache + attention dots | 163 | **yes** | no |
+| open / close / metadata | 360 | no | yes |
+
+Totals: ≈ **950 lines of hot loops**, ≈ **1400 lines of one-time or cold
+code**. The C file is not monolithic in purpose; 60% of it is setup.
+
+### 6.3 Why the hot part is C
+
+The hot loops do things the Goose kernel surface does not express today:
+
+- read 4/5/6-bit blocks directly from the mapped file, without expanding a row
+  to f32;
+- quantise the activation to Q8_0 once per projection, then use
+  `vdotq_s32` integer dot products;
+- split rows over `dispatch_apply` on Apple;
+- store the KV cache as `_Float16` and run attention dots over it.
+
+`tensor/kernels.goose` is a pure-Goose reference plus `simd fn`, but every
+signature there is `f32[:]`. Goose lowers `simd fn` to vectorised C for f32
+element-wise and matmul loops; it has no integer dot-product or f16 pointer
+surface. A pure-Goose quantised dot has to unpack the block into an f32 scratch
+row first, which is the work the C path avoids.
+
+Measured in this repo (Qwen2.5-0.5B Q4_K_M, M3 Pro, short context):
+
+| implementation | decode |
+|---|---|
+| C scalar + GCD (P1) | 31.5 tok/s |
+| C NEON (P1b) | 64.8 tok/s |
+| C NEON + f16 KV (P4) | 75.6 tok/s |
+| llama.cpp, CPU only | ≈ 60 tok/s |
+| llama.cpp, Metal | ≈ 180 tok/s |
+
+A pure-Goose version has not been benchmarked. At best it would be comparable
+to the scalar C path; the block unpacking and the activation table would add
+work. Treat 2–3× as the expected cost, not a measured one.
+
+### 6.4 Options
+
+**A. Keep the current seam.** One C file, all hot and cold code together.
+Simplest boundary, best performance. This is the status quo.
+
+**B. Goose-first, slim C.** Move parsing, metadata, tokenizer and dequantisers
+(≈ 1400 lines) to Goose; keep only the dots, batched linear, embed and KV
+(≈ 950 lines) in C. Same per-token performance. The caveat is `mmap`: if the
+Goose standard library has no equivalent, either keep a ~20-line `mmap`
+extern or accept copying the file into memory (469 MB, slower cold start).
+This is the option that best matches "as much Goose as possible" without a
+speed loss.
+
+**C. Pure-Goose backend.** Keep C as the default, add a build/runtime switch
+that uses the Goose reference kernels for dots and attention. Useful for
+portability, teaching and cross-checking; 2–3× slower. It does not remove the
+C file, it makes it optional.
+
+### 6.5 Migration sketch for B
+
+1. Add a small `mmap` extern (or a documented copy fallback).
+2. Move the metadata reader and vocabulary tables into `gguf/parse.goose`.
+3. Move the tokenizer behind the existing `gguf/tokenizer.goose` API; the
+   Qwen2 pre-tokeniser becomes one implementation of several.
+4. Leave `gguf/src/gguf.c` with `aig_gguf_linear`, `aig_gguf_linear_batch`,
+   `aig_gguf_embed`, the dot kernels and the KV functions.
+5. Gate it: same logits (bit-identical where the arithmetic order is
+   preserved), same load time, same decode tok/s, full `tests/run.sh` green.
+
+## 7. Recommendation
+
+- **For model breadth:** do M1 first. It is weeks, not months, and covers the
+  files most people actually run. Do not start with MoE or multimodal.
+- **For Goose purity:** do B, but measure load time and decode before and
+  after. Leave the hot loops where they are; the expected 2–3× cost is not
+  worth the purity.
+- **For throughput:** P6 (Metal) comes before either. The CPU path is already
+  close to llama.cpp's CPU path; the remaining 2.4× is on the GPU.
+
+The three tracks are independent. M1 changes `model.goose` / `forward.goose`
+and the tokenizer; B changes where code lives; P6 changes the kernels' target.

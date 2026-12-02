@@ -330,7 +330,9 @@ the f16 KV cache.
 norms, RoPE conventions and head layouts differ), and reading
 `tokenizer.chat_template` instead of hard-coding Qwen's. Those are architecture
 work, not quantisation, and are better done together with P6 so the new
-families can be validated on the same kernels.
+families can be validated on the same kernels. See
+[gguf-coverage.md](gguf-coverage.md) for the scope of that work, the remaining
+quant types, and a measured inventory of what the C seam is used for.
 
 ### P6 — GPU
 
