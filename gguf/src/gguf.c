@@ -18,6 +18,10 @@
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #if defined(__APPLE__)
 #include <dispatch/dispatch.h>
 #endif
@@ -123,8 +127,9 @@ typedef struct {
 
 /* ---- process state ------------------------------------------------------ */
 
-static uint8_t *g_file;
-static uint64_t g_fsize;
+static uint8_t *g_file;      /* mmap base; the whole GGUF file stays mapped */
+static int      g_fd;        /* file descriptor, -1 when closed */
+static uint64_t g_fsize;     /* actual file size */
 static uint64_t g_data_off;
 
 static Tensor  *g_ts;
@@ -1342,7 +1347,12 @@ int64_t aig_gguf_accum(sl_f32 scores, sl_f32 v, int64_t rows, sl_f32 dst) {
 /* ---- open / close ------------------------------------------------------- */
 
 static void free_state(void) {
-    free(g_file);        g_file = NULL;
+    if (g_file && g_fd >= 0) {
+        munmap(g_file, (size_t)g_fsize);
+    }
+    g_file = NULL;
+    if (g_fd >= 0) { close(g_fd); }
+    g_fd = -1;
     free(g_ts);          g_ts = NULL;
     free(g_qx);          g_qx = NULL;
     free(g_qdx);         g_qdx = NULL;
@@ -1435,20 +1445,22 @@ int64_t aig_gguf_open(sl_u8 path) {
     memcpy(p, path.data, (size_t)path.len);
     p[path.len] = 0;
 
-    FILE *f = fopen(p, "rb");
+    g_fd = open(p, O_RDONLY);
     free(p);
-    if (!f) { return err("open: cannot open the model file"); }
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return err("open: seek failed"); }
-    long sz = ftell(f);
-    if (sz <= 0) { fclose(f); return err("open: the file is empty"); }
-    rewind(f);
-    g_fsize = (uint64_t)sz;
-    g_file = (uint8_t *)malloc((size_t)g_fsize);
-    if (!g_file) { fclose(f); return err("open: out of memory for the file"); }
-    if (fread(g_file, 1, (size_t)g_fsize, f) != (size_t)g_fsize) {
-        fclose(f); free_state(); return err("open: short read");
+    if (g_fd < 0) { return err("open: cannot open the model file"); }
+    struct stat st;
+    if (fstat(g_fd, &st) != 0) {
+        close(g_fd); g_fd = -1; return err("open: fstat failed");
     }
-    fclose(f);
+    if (st.st_size <= 0) {
+        close(g_fd); g_fd = -1; return err("open: the file is empty");
+    }
+    g_fsize = (uint64_t)st.st_size;
+    void *mp = mmap(NULL, (size_t)g_fsize, PROT_READ, MAP_PRIVATE, g_fd, 0);
+    if (mp == MAP_FAILED) {
+        close(g_fd); g_fd = -1; return err("open: mmap failed");
+    }
+    g_file = (uint8_t *)mp;
 
     Rd r = { 0 };
     uint32_t magic = 0, version = 0;

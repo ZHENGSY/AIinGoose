@@ -57,7 +57,7 @@ reports about 180 tok/s generation for the same file.
 | P1 quantised weights | **done** | 2.5 GB → 468 MB; decode unchanged (31.5 / 22.5 / 18.1 tok/s); logits cosine 0.99952 |
 | P1b SIMD dots | **done** | decode 31.5 → 64.8 tok/s, prefill 32.9 → 69.1 tok/s; same top-1, cosine 0.9997 against the scalar path |
 | P2 batched prefill | **done** | forward_batch_into + aig_gguf_linear_batch. vs llama.cpp: top-1 identical, top-10 all overlap, cosine 0.99914 (same class as the per-token path at 0.99915). TTFT on M3 Pro: 128→1.44 s (2× faster than per-token 2.87 s), 512→6.76 s (1.44×), 1024→21.08 s (1.3×). Decode unchanged (per-token forward_into). |
-| P3 mmap | planned | target load under 50 ms |
+| P3 mmap | **done** | 热 load 17 ms，冷 303 ms；`open + fstat + mmap(PROT_READ,MAP_PRIVATE)` 替换 `fopen + malloc + fread` |
 | P4 KV f16 | planned | target half the cache |
 | P5 coverage | planned | Q4_0 / Q5_K / Q2_K, Llama, Gemma |
 | P6 Metal | planned | GPU matvec / attention |
