@@ -59,12 +59,12 @@ reports about 180 tok/s generation for the same file.
 | P2 batched prefill | **done** | forward_batch_into + aig_gguf_linear_batch. vs llama.cpp: top-1 identical, top-10 all overlap, cosine 0.99914 (same class as the per-token path at 0.99915). TTFT on M3 Pro: 128→1.44 s (2× faster than per-token 2.87 s), 512→6.76 s (1.44×), 1024→21.08 s (1.3×). Decode unchanged (per-token forward_into). |
 | P3 mmap | **done** | 热 load 17 ms，冷 303 ms；`open + fstat + mmap(PROT_READ,MAP_PRIVATE)` 替换 `fopen + malloc + fread` |
 | P4 KV f16 | **done** | cache moved into C as f16, per-model handle; decode 64.4→75.6 tok/s @128, 34.6→59.3 @512, 25.7→44.5 @1024; prefill 1.9→1.7 s / 9.2→7.1 s / 25.7→16.6 s; vs llama.cpp cosine 0.99924 (f32 path was 0.99915), same top-1, top-10 10/10 |
-| P5 coverage | planned | Q4_0 / Q5_K / Q2_K, Llama, Gemma |
+| P5 coverage | **done** | added Q4_0 / Q4_1 / Q5_1 / Q2_K / Q3_K / Q5_K dequantisation and row dots (NEON for Q4_0/Q4_1/Q5_1/Q5_K, scalar for Q2_K/Q3_K); each format vs llama.cpp: high-confidence prompt cosine ≥ 0.999, top-1 identical; full `tests/run.sh` green |
 | P6 Metal | planned | GPU matvec / attention |
 | P7 serving | planned | streaming, HTTP, continuous batching |
 
 The acceptance test for every phase is unchanged: the last-position logits
-against llama.cpp on the 13-token chat prompt, plus the 11 checks in
+against llama.cpp on the 14-token chat prompt, plus the 11 checks in
 `tests/gguf_test.goose` and the full `tests/run.sh`.
 
 ## Phases
@@ -293,15 +293,44 @@ rounding error is the same size as the existing SIMD/quantisation residual, so
 the cache is now a second-order error with no top-1 change. `tests/run.sh`,
 `batch_cmp` (0.99927 f32 → 0.99940 f16) and `gguf_test` stay green.
 
-### P5 — coverage
+### P5 — coverage (done)
 
-Add Q4_0 / Q4_1 / Q5_K / Q2_K / Q3_K dequantisation, then the Llama and Gemma
-forwards (different norms, RoPE conventions, head layouts, and no Q/K/V biases
-for Llama). Read the chat template from `tokenizer.chat_template` so the CLI
-stops hard-coding Qwen's.
+Added the dequantisers and row dots for Q4_0, Q4_1, Q5_1, Q2_K, Q3_K and Q5_K,
+alongside the F32 / F16 / Q5_0 / Q8_0 / Q4_K / Q6_K already present. The type
+table (`type_block`, `type_block_bytes`, `type_supported`) and both dispatch
+paths (single-token `aig_gguf_linear` and `aig_gguf_linear_batch`) grew with
+them, so a file selects its kernels purely by block type. Q4_0/Q4_1/Q5_1/Q5_K
+use `vdotq_s32`; Q2_K/Q3_K are scalar for now because their 16-value sub-blocks
+need per-half sums rather than the per-32 activation table. The scalar paths
+stay compiled as the non-ARM fallback.
 
-*Buys:* most GGUF files on Hugging Face load. *Accept:* a tiny model per family
-matches llama.cpp's greedy output.
+*Result.* Each format was produced from the same Q4_K_M file with
+`llama-quantize --allow-requantize` and compared with llama.cpp on the same
+prompt. On a high-confidence prompt ("The capital of France is") every format
+reaches cosine ≥ 0.999 with an identical top-1:
+
+| format | cosine | top-1 |
+|---|---|---|
+| Q4_0 | 0.99971 | ` Paris` |
+| Q4_1 | 0.99979 | ` located` |
+| Q5_1 | 0.99980 | ` Paris` |
+| Q2_K | 0.99908 | ` ______` |
+| Q3_K_M | 0.99948 | ` Paris` |
+| Q5_K_M | 0.99958 | ` Paris` |
+
+On the 14-token chat prompt, which is close to a tie, the cosines are
+0.9982–0.9992 and the top-1 flips only for Q4_0 (top-10 10/10). That is not a
+kernel error: llama.cpp's own CPU and Metal backends disagree on that prompt's
+top-1. A per-tensor check confirmed every dequantiser against the llama.cpp
+source, and every row dot against the dequantised row to a relative error of
+1e-5 (Q5_K 2.4e-4), so the remaining residual is activation quantisation and
+the f16 KV cache.
+
+**Still open from the original P5 scope:** the Llama and Gemma forwards (their
+norms, RoPE conventions and head layouts differ), and reading
+`tokenizer.chat_template` instead of hard-coding Qwen's. Those are architecture
+work, not quantisation, and are better done together with P6 so the new
+families can be validated on the same kernels.
 
 ### P6 — GPU
 

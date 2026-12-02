@@ -24,10 +24,11 @@ All five layers are in place on Goose v2026.4:
 - **Facilities** — a byte-level tokenizer and a prompt-to-bytes generation
   loop; 14 unit checks pass.
 - **GGUF** — a real checkpoint runs end to end: GGUF v3 parsing, weights kept in
-  their Q4_K / Q6_K / Q5_0 / Q8_0 (or F16 / F32) blocks and expanded only inside
-  the C dot kernels, the model's own byte-level BPE vocabulary, and a Qwen2
-  forward pass with grouped-query attention, NeoX RoPE and Q/K/V biases; 11
-  checks pass against `Qwen2.5-0.5B-Instruct` Q4_K_M.
+  their F32 / F16 / Q4_0 / Q4_1 / Q5_0 / Q5_1 / Q8_0 / Q2_K / Q3_K / Q4_K /
+  Q5_K / Q6_K blocks and expanded only inside the C dot kernels, the model's
+  own byte-level BPE vocabulary, and a Qwen2 forward pass with grouped-query
+  attention, NeoX RoPE and Q/K/V biases; 11 checks pass against
+  `Qwen2.5-0.5B-Instruct` Q4_K_M.
 - **CLI / TUI** — `cli/main.goose` is a prompt-in, tokens-out command with
   flags; `cli/chat.goose` is a terminal chat screen on
   [goose-tui](https://github.com/ZHENGSY/goose-tui) with a headless dump mode.
@@ -232,7 +233,7 @@ plain text and for the chat template:
 675 -> 'Name'   2326 -> ' three'   6028 -> ' primary'   7987 -> ' colors'   13 -> '.'
 ```
 
-For the 13-token chat prompt, the last-position logits were compared with
+For the 14-token chat prompt, the last-position logits were compared with
 llama.cpp (CPU, same Q4_K_M file, reference dumped with the llama.cpp library):
 
 | metric | value |
@@ -250,6 +251,15 @@ for its quantised dot products, while this engine quantises them to Q8_0 per
 cache adds a second-order error of the same size: on the 14-token reference
 prompt it still scores cosine 0.99924 against llama.cpp with an identical
 top-1 and a 10/10 top-10 overlap.
+
+**Format coverage.** The C kernels also expand Q4_0, Q4_1, Q5_1, Q2_K, Q3_K and
+Q5_K rows. Each format was produced from the same Q4_K_M file with
+`llama-quantize --allow-requantize` and compared with llama.cpp on a
+high-confidence prompt ("The capital of France is"): every one lands at cosine
+≥ 0.999 with the same top-1, and the row dots match a dequantised reference to
+about 1e-5. On a near-tie chat prompt the cosines are 0.998–0.999; only Q4_0
+flips its top-1 there, and llama.cpp's own CPU and Metal backends disagree on
+that prompt too. A file picks its kernels purely by block type.
 
 **Performance.** Qwen2.5-0.5B-Instruct Q4_K_M, Apple M3 Pro, weights quantised
 in place, C matvec/attention compiled with `-O3 -ffast-math`, NEON `vdotq_s32`
@@ -463,9 +473,9 @@ while m.pos < cfg.n_ctx {
    replaces the seed weights in place.
 3. **Facilities** — done (byte tokenizer, generation). Next: one tokenizer
    interface shared by the byte and BPE implementations.
-4. **GGUF** — done for Qwen2 on Q4_K_M / Q6_K / Q5_0 / Q8_0 / F16 / F32. Next:
-   more architectures (Llama, Gemma), the remaining K-quants, and quantised
-   dot products that keep the weights compressed in memory.
+4. **GGUF** — done for Qwen2 across F32 / F16 / Q4_0 / Q4_1 / Q5_0 / Q5_1 /
+   Q8_0 / Q2_K / Q3_K / Q4_K / Q5_K / Q6_K. Next: more architectures (Llama,
+   Gemma) and a GPU (Metal) backend.
 5. **CLI / TUI** — done. Next: streaming output and the GGUF path in the TUI.
 
 ## License

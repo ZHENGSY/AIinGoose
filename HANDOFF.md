@@ -70,7 +70,26 @@ f16 误差与既有 SIMD/量化残差同量级，没有改变 top-1。
 **验收**：cosine ≥ 0.999（对 llama.cpp），top-1 相同。当前全满足。
 
 参考 logits 文件：`/tmp/ref2.txt`（llama_logits 工具输出）。
-prompt IDs: `151644 8948 198 2610 525 264 10950 17847 13 151645 198 151644 872 198`（13 token）。
+prompt IDs: `151644 8948 198 2610 525 264 10950 17847 13 151645 198 151644 872 198`（14 token）。
+
+P5 新格式的验证是把同一份 Q4_K_M 用 `llama-quantize --allow-requantize` 转成各格式，
+再用同一个 prompt 与 llama.cpp（CPU）逐格式对比：
+
+| 格式 | chat prompt cosine | top-1 | 高置信 prompt cosine | top-1 |
+|---|---|---|---|---|
+| Q4_0 | 0.99924 | 近 tie，top-10 10/10 | 0.99971 | ` Paris` = |
+| Q4_1 | 0.99817 | 40 = | 0.99979 | ` located` = |
+| Q5_1 | 0.99872 | 40 = | 0.99980 | ` Paris` = |
+| Q2_K | 0.99885 | 2610 = | 0.99908 | ` ______` = |
+| Q3_K_M | 0.99904 | 40 = | 0.99948 | ` Paris` = |
+| Q5_K_M | 0.99915 | 40 = | 0.99958 | ` Paris` = |
+
+chat prompt 的 logits 本身接近平局：llama.cpp 自己的 CPU 与 Metal 在这个 prompt 上
+top-1 都不同（Q4_0 上 CPU 14880 `请` vs Metal 22043 `Given`，本引擎与 Metal 一致），
+所以那里的 top-1 翻转不能当成本引擎的误差。高置信
+prompt（"The capital of France is"）上六种格式全部 cosine ≥ 0.999 且 top-1 相同。
+另外逐 tensor 校验过：每种 dequant 与 llama.cpp 源码一致，dot 与 dequant 的相对误差
+在 1e-5 量级（Q5_K 最差 2.4e-4），说明残差来自激活量化与 f16 KV，不是格式解析。
 
 ## 已完成阶段
 
@@ -82,6 +101,7 @@ prompt IDs: `151644 8948 198 2610 525 264 10950 17847 13 151645 198 151644 872 1
 | P2 batch prefill | `ac6c746` + `76c3d04` | `quantize_q8_batch` + `aig_gguf_linear_batch`；`forward_batch_into`，linear 全走 batch | 1-token cos≈1.0；14-token cos=0.99924；TTFT 2×@128 |
 | P3 mmap | `97d8502` | `open + fstat + mmap(PROT_READ,MAP_PRIVATE)` 替换 `fopen + malloc + fread`；`munmap + close` 替换 `free(g_file)` | 热 load 17-19 ms，所有功能不变 |
 | P4 KV f16 | `084730f` | KvCache 移到 C（per-model 句柄），`_Float16` head-major `[layer][head][pos][dim]`；`kv_new/reset/write/dots_kv/accum_kv`；Goose `mem` 只留 norm | vs llama.cpp cosine 0.99924（f32 0.99915），top-1 40 相同；decode 长上下文 +73% |
+| P5 格式覆盖 | `a32ab19` | 新增 Q4_0/Q4_1/Q5_1/Q2_K/Q3_K/Q5_K 的 dequant 与 row dot（Q4_0/Q4_1/Q5_1/Q5_K 有 NEON，Q2_K/Q3_K 标量），`type_block` / `type_block_bytes` / `type_supported` 与两条 dispatch 同步 | 六种格式各自与 llama.cpp 比：高置信 prompt cosine ≥ 0.999、top-1 全同；全套 `tests/run.sh` 绿（用 Q5_K_M 替代模型） |
 
 ## C 层核心数据结构
 
@@ -211,22 +231,20 @@ goose run tests/linear_cmp.goose -- MODEL.gguf   # 控制变量对比
 
 ## 当前状态
 
-- 分支：`main`，ahead of `origin/main` by **2 commits**（P4 代码 + 文档），尚未 push。
-- 工作区干净（handover 文档写完一起 push）。
+- 分支：`main`，ahead of `origin/main` by **3 commits**（P4 代码 + P4 文档 + P5 代码），尚未 push。
+- 工作区：P5 文档改动待提交。
 - 模型：`/Volumes/aiModel/LLModels/aigoose-models/qwen2.5-0.5b-instruct-q4_k_m.gguf` (469MB, Q4_K_M)。
-- 可选备用模型目录：`~/.cache/aigoose-models/`（当前不存在，可复制一份加速热启动）。
+  **注意**：外部卷 `aiModel` 在 P5 验证期间掉线（`diskutil list` 已看不到），原文件暂不可用；
+  `~/.cache/aigoose-models/qwen2.5-0.5b-instruct-q4_k_m.gguf` 现在放的是 `out-Q5_K_M.gguf`
+  的副本（498MB），`tests/run.sh` 会用它。卷恢复后请换回原 Q4_K_M 并重跑一次。
+- 各格式测试文件在 `/tmp/aigoose-quants/`（Q4_0/Q4_1/Q5_K_M/Q2_K/Q3_K_M/Q5_1，约 2.6GB），
+  都是原 Q4_K_M 用 `llama-quantize --allow-requantize` 转出来的。
 
 ## 后续任务（按影响/成本比排序）
 
-### P5 量化格式覆盖 — **推荐下一步**
-P4 已完成，下一步成本最低、收益最广的是补齐格式。
-当前模型只用了 Q4_K_M / Q5_0 / Q6_K。补：
-- Q8_0 / Q4_0 / Q5_K / Q2_K（llama.cpp 常用）
-- Q6_K 的 SIMD dot 已写，但 Q4_K 仍是标量（当前模型没用到，可懒做）
-- 验收：每种格式用一个小模型对比 llama.cpp greedy 输出 + cosine。
-
-### P6 Metal — 大任务
-GPU 上做 matvec 和 attention。llama.cpp Metal 模式 decode 到 ~180 tok/s。
+### P6 Metal — **推荐下一步**
+格式覆盖（P5）已完成。下一步是 GPU 上做 matvec 和 attention。llama.cpp Metal
+模式 decode 到 ~180 tok/s。
 - 需要在 `gguf.c` 旁边新增 `gguf-metal.mm`（或拆成 Metal shader 文件）
 - 复用现有 tensor 布局和 GEMM 批量接口
 - f16 KV cache 已经是 Metal 友好的布局（head-major, half）
@@ -243,6 +261,12 @@ GPU 上做 matvec 和 attention。llama.cpp Metal 模式 decode 到 ~180 tok/s�
 ## 参考工具
 - llama.cpp brew: `/opt/homebrew/bin/llama-*`
 - llama_logits: `/tmp/llama_logits`（从 llama.cpp 源码编译的参考 logits dump）
+- 同机的 `llama-cli` 默认进对话模式会套 chat template；要比 raw ids 必须自己写
+  `llama_decode` 小工具（P5 用的是 `/tmp/llref2.c`），并确认它输出的 vocab 数和
+  token 数。
+- **坑**：zsh 不会对未加引号的 `$IDS` 做分词。`cmd $IDS` 会把整串 id 当成一个参数，
+  只跑第一个 token。必须用数组 `IDS=(151644 8948 ...); cmd $IDS`，否则对比的
+  cosine 会完全错误（P5 验证时踩过一次）。
 - 参考 logits: `/tmp/ref2.txt`
 - 对比脚本：可以直接 `python3 -c "..."` 做 cosine 对比
 
