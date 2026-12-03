@@ -1910,16 +1910,17 @@ static float dot_q5_K_row(const uint8_t *row, int64_t cols,
     return y;
 }
 
-int64_t aig_gguf_linear(int64_t h, int64_t bh, sl_f32 x, sl_f32 dst) {
+/* Validate a projection against the ABI: the activation width is the tensor's
+ * first dimension, the destination length its row count, and the optional bias
+ * is f32 with one value per row. */
+static int64_t lin_check(int64_t h, int64_t bh, int64_t cols, int64_t dst_len,
+        const Tensor **out_t, const float **out_bias, int64_t *out_rows) {
     if (!g_open || h < 0 || h >= g_nt) { return err("linear: bad tensor"); }
     const Tensor *t = &g_ts[h];
     if (t->nd < 1 || t->nd > 2) { return err("linear: rank"); }
-    int64_t cols = (int64_t)t->dims[0];
+    if ((int64_t)t->dims[0] != cols) { return err("linear: bad shape"); }
     int64_t rows = t->nd == 2 ? (int64_t)t->dims[1] : 1;
-    if (x.len != cols || dst.len != rows) { return err("linear: bad shape"); }
-    int64_t rb = row_bytes(t->type, cols);
-    if (rb < 0) { return err("linear: unsupported type or width"); }
-
+    if (dst_len != rows) { return err("linear: bad shape"); }
     const float *bias = NULL;
     if (bh >= 0) {
         if (bh >= g_nt) { return err("linear: bad bias"); }
@@ -1929,29 +1930,25 @@ int64_t aig_gguf_linear(int64_t h, int64_t bh, sl_f32 x, sl_f32 dst) {
         }
         bias = (const float *)bt->data;
     }
+    *out_t = t; *out_bias = bias; *out_rows = rows;
+    return 0;
+}
 
-#if defined(__APPLE__)
-    /* Try the GPU for the big projections before quantising for the CPU.
-     * aig_metal_linear handles the type or declines; on decline we fall
-     * through to the CPU kernel below. */
-    if (aig_metal_ready() &&
-            aig_metal_linear(t->data, t->type, rb, cols, rows,
-                             x.data, dst.data)) {
-        if (bias != NULL) {
-            for (int64_t r = 0; r < rows; r++) { dst.data[r] += bias[r]; }
-        }
-        return 0;
-    }
-#endif
+/* The CPU kernel for one projection: quantise the activation once, then one
+ * dot per output row. */
+static int64_t linear_cpu(const Tensor *t, const float *bias, int64_t cols,
+        int64_t rows, const float *x, float *dst) {
+    int64_t rb = row_bytes(t->type, cols);
+    if (rb < 0) { return err("linear: unsupported type or width"); }
 
     if (t->type != GGUF_F32 && t->type != GGUF_F16) {
         if (!ensure_quant(cols)) { return err("linear: out of memory"); }
-        quantize_q8(x.data, cols);
+        quantize_q8(x, cols);
     }
 
     const uint8_t *wbase = t->data;
-    const float *xp = x.data;
-    float *out = dst.data;
+    const float *xp = x;
+    float *out = dst;
     uint32_t type = t->type;
     AIG_PARALLEL(rows, rows * cols, r, {
         const uint8_t *row = wbase + (size_t)r * rb;
@@ -1978,6 +1975,309 @@ int64_t aig_gguf_linear(int64_t h, int64_t bh, sl_f32 x, sl_f32 dst) {
     });
     return 0;
 }
+
+/* A group of projections that share one activation. The GPU runs the whole
+ * group in one command buffer -- the round trip, not the dots, is what makes a
+ * per-projection submission slow -- and any miss falls back to the CPU for the
+ * whole group so a half-built command buffer is never observed. */
+static int64_t linear_group(int n, const int64_t *hs, const int64_t *bs,
+        sl_f32 x, const sl_f32 *dsts) {
+    const Tensor *ts[4];
+    const float *biases[4];
+    int64_t rows[4];
+    for (int i = 0; i < n; i++) {
+        if (!g_open || hs[i] < 0 || hs[i] >= g_nt) {
+            return err("linear: bad tensor");
+        }
+        if (x.len != (int64_t)g_ts[hs[i]].dims[0]) {
+            return err("linear: bad shape");
+        }
+        if (lin_check(hs[i], bs[i], x.len, dsts[i].len,
+                      &ts[i], &biases[i], &rows[i]) != 0) {
+            return -1;
+        }
+    }
+
+#if defined(__APPLE__)
+    const void *ws[4];
+    uint32_t types[4];
+    int64_t rbs[4];
+    float *outs[4];
+    int ok = 1;
+    for (int i = 0; i < n; i++) {
+        rbs[i] = row_bytes(ts[i]->type, x.len);
+        if (rbs[i] < 0) { ok = 0; break; }
+        ws[i] = ts[i]->data;
+        types[i] = ts[i]->type;
+        outs[i] = dsts[i].data;
+    }
+    if (ok && aig_metal_ready() &&
+            aig_metal_linear_multi(n, ws, types, rbs, rows, x.len,
+                                   x.data, outs)) {
+        for (int i = 0; i < n; i++) {
+            if (biases[i] != NULL) {
+                for (int64_t r = 0; r < rows[i]; r++) {
+                    outs[i][r] += biases[i][r];
+                }
+            }
+        }
+        return 0;
+    }
+#else
+    (void)n;
+#endif
+
+    for (int i = 0; i < n; i++) {
+        if (linear_cpu(ts[i], biases[i], x.len, rows[i], x.data,
+                       dsts[i].data) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int64_t aig_gguf_linear(int64_t h, int64_t bh, sl_f32 x, sl_f32 dst) {
+    int64_t hs[1] = { h }, bs[1] = { bh };
+    sl_f32 ds[1] = { dst };
+    return linear_group(1, hs, bs, x, ds);
+}
+
+int64_t aig_gguf_linear2(int64_t h0, int64_t b0, int64_t h1, int64_t b1,
+        sl_f32 x, sl_f32 d0, sl_f32 d1) {
+    int64_t hs[2] = { h0, h1 }, bs[2] = { b0, b1 };
+    sl_f32 ds[2] = { d0, d1 };
+    return linear_group(2, hs, bs, x, ds);
+}
+
+int64_t aig_gguf_linear3(int64_t h0, int64_t b0, int64_t h1, int64_t b1,
+        int64_t h2, int64_t b2, sl_f32 x, sl_f32 d0, sl_f32 d1, sl_f32 d2) {
+    int64_t hs[3] = { h0, h1, h2 }, bs[3] = { b0, b1, b2 };
+    sl_f32 ds[3] = { d0, d1, d2 };
+    return linear_group(3, hs, bs, x, ds);
+}
+
+/* ---- GPU-resident token ------------------------------------------------- *
+ * The Goose forward calls these instead of the per-projection path when the
+ * GPU is on. A handle is a float offset into the Metal workspace; the weights
+ * stay GGUF tensor handles. Everything is encoded into one command buffer and
+ * waited on in aig_gguf_gpu_end. */
+#if defined(__APPLE__)
+
+int64_t aig_gguf_gpu_available(void) { return aig_metal_ready(); }
+int64_t aig_gguf_gpu_debug(void) {
+    return getenv("AIG_GPU_DEBUG") != NULL ? 1 : 0;
+}
+int64_t aig_gguf_gpu_begin(void) { return aig_metal_gpu_begin(); }
+int64_t aig_gguf_gpu_end(void) { return aig_metal_gpu_end(); }
+int64_t aig_gguf_gpu_ws(int64_t n_floats) {
+    return aig_metal_ws_alloc(n_floats);
+}
+int64_t aig_gguf_gpu_write(int64_t dst, sl_f32 src) {
+    float *p = (float *)aig_metal_ws_ptr(dst);
+    if (p == NULL || src.len < 0) { return err("gpu: bad workspace handle"); }
+    memcpy(p, src.data, (size_t)src.len * 4);
+    return 0;
+}
+int64_t aig_gguf_gpu_read(int64_t src, sl_f32 dst) {
+    const float *p = (const float *)aig_metal_ws_ptr(src);
+    if (p == NULL || dst.len < 0) { return err("gpu: bad workspace handle"); }
+    memcpy(dst.data, p, (size_t)dst.len * 4);
+    return 0;
+}
+int64_t aig_gguf_gpu_kv_new(int64_t n_layer, int64_t ctx, int64_t kv_dim,
+        int64_t n_kv) {
+    return aig_metal_gpu_kv_new(n_layer, ctx, kv_dim, n_kv);
+}
+int64_t aig_gguf_gpu_kv_reset(int64_t kv) {
+    return aig_metal_gpu_kv_reset(kv);
+}
+
+/* A norm scale is an f32 tensor in the file; the GPU uploads and caches it. */
+int64_t aig_gguf_gpu_norm(int64_t src, int64_t w, int64_t dst, int64_t n,
+        double eps) {
+    if (src < 0 || dst < 0 || n <= 0) { return err("gpu_norm: bad shape"); }
+    const float *wp = NULL;
+    if (w >= 0) {
+        if (w >= g_nt) { return err("gpu_norm: bad tensor"); }
+        const Tensor *t = &g_ts[w];
+        if (t->type != GGUF_F32) { return err("gpu_norm: weight must be f32"); }
+        wp = (const float *)t->data;
+    }
+    if (!aig_metal_gpu_norm(wp, src, dst, n, (float)eps)) {
+        return err("gpu_norm: encoding failed");
+    }
+    return 0;
+}
+
+static int64_t gpu_linear_one(int64_t h, int64_t bh, int64_t src, int64_t dst,
+        const Tensor **out_t, int64_t *out_cols, int64_t *out_rows,
+        const float **out_bias, int64_t *out_rb) {
+    (void)src; (void)dst;
+    if (!g_open || h < 0 || h >= g_nt) { return err("gpu_linear: bad tensor"); }
+    const Tensor *t = &g_ts[h];
+    if (t->nd < 1 || t->nd > 2) { return err("gpu_linear: rank"); }
+    int64_t rows = t->nd == 2 ? (int64_t)t->dims[1] : 1;
+    const float *bias = NULL;
+    if (bh >= 0) {
+        if (bh >= g_nt) { return err("gpu_linear: bad bias"); }
+        const Tensor *bt = &g_ts[bh];
+        if (bt->type != GGUF_F32 || bt->ne != rows) {
+            return err("gpu_linear: bias must be f32 and match the rows");
+        }
+        bias = (const float *)bt->data;
+    }
+    int64_t cols = (int64_t)t->dims[0];
+    int64_t rb = row_bytes(t->type, cols);
+    if (rb < 0) { return err("gpu_linear: unsupported type or width"); }
+    *out_t = t; *out_cols = cols; *out_rows = rows; *out_bias = bias;
+    *out_rb = rb;
+    return 0;
+}
+
+int64_t aig_gguf_gpu_linear(int64_t h, int64_t bh, int64_t src, int64_t dst) {
+    const Tensor *t; int64_t cols, rows, rb; const float *bias;
+    if (gpu_linear_one(h, bh, src, dst, &t, &cols, &rows, &bias, &rb) != 0) {
+        return -1;
+    }
+    if (!aig_metal_gpu_linear(t->data, t->type, rb, cols, rows, bias,
+                              src, dst)) {
+        return err("gpu_linear: encoding failed");
+    }
+    return 0;
+}
+
+int64_t aig_gguf_gpu_linear2(int64_t h0, int64_t b0, int64_t h1, int64_t b1,
+        int64_t src, int64_t d0, int64_t d1) {
+    int64_t hs[2] = { h0, h1 }, bs[2] = { b0, b1 };
+    int64_t ds[2] = { d0, d1 };
+    for (int i = 0; i < 2; i++) {
+        const Tensor *t; int64_t cols, rows, rb; const float *bias;
+        if (gpu_linear_one(hs[i], bs[i], src, ds[i], &t, &cols, &rows, &bias,
+                           &rb) != 0) {
+            return -1;
+        }
+        if (!aig_metal_gpu_linear(t->data, t->type, rb, cols, rows, bias,
+                                  src, ds[i])) {
+            return err("gpu_linear2: encoding failed");
+        }
+    }
+    return 0;
+}
+
+int64_t aig_gguf_gpu_linear3(int64_t h0, int64_t b0, int64_t h1, int64_t b1,
+        int64_t h2, int64_t b2, int64_t src, int64_t d0, int64_t d1,
+        int64_t d2) {
+    int64_t hs[3] = { h0, h1, h2 }, bs[3] = { b0, b1, b2 };
+    int64_t ds[3] = { d0, d1, d2 };
+    for (int i = 0; i < 3; i++) {
+        const Tensor *t; int64_t cols, rows, rb; const float *bias;
+        if (gpu_linear_one(hs[i], bs[i], src, ds[i], &t, &cols, &rows, &bias,
+                           &rb) != 0) {
+            return -1;
+        }
+        if (!aig_metal_gpu_linear(t->data, t->type, rb, cols, rows, bias,
+                                  src, ds[i])) {
+            return err("gpu_linear3: encoding failed");
+        }
+    }
+    return 0;
+}
+
+int64_t aig_gguf_gpu_rope(int64_t x, int64_t heads, int64_t hd, int64_t cosh,
+        int64_t sinh, double scale) {
+    if (!aig_metal_gpu_rope(x, heads, hd, cosh, sinh, (float)scale)) {
+        return err("gpu_rope: encoding failed");
+    }
+    return 0;
+}
+
+int64_t aig_gguf_gpu_attn(int64_t kv, int64_t layer, int64_t q, int64_t k,
+        int64_t v, int64_t out, int64_t scores, int64_t pos, int64_t nh,
+        int64_t nkv, int64_t hd) {
+    if (!aig_metal_gpu_attn(kv, layer, q, k, v, out, scores, pos, nh, nkv,
+                            hd)) {
+        return err("gpu_attn: encoding failed");
+    }
+    return 0;
+}
+
+int64_t aig_gguf_gpu_silu_mul(int64_t g, int64_t u, int64_t n) {
+    if (!aig_metal_gpu_silu_mul(g, u, n)) {
+        return err("gpu_silu: encoding failed");
+    }
+    return 0;
+}
+
+int64_t aig_gguf_gpu_add(int64_t a, int64_t b, int64_t n) {
+    if (!aig_metal_gpu_add(a, b, n)) {
+        return err("gpu_add: encoding failed");
+    }
+    return 0;
+}
+
+int64_t aig_gguf_gpu_embed(int64_t h, int64_t token, int64_t dst) {
+    if (!g_open || h < 0 || h >= g_nt) { return err("gpu_embed: bad tensor"); }
+    const Tensor *t = &g_ts[h];
+    if (t->nd != 2) { return err("gpu_embed: not a matrix"); }
+    int64_t cols = (int64_t)t->dims[0];
+    int64_t rows = (int64_t)t->dims[1];
+    if (token < 0 || token >= rows) { return err("gpu_embed: bad token"); }
+    float *p = (float *)aig_metal_ws_ptr(dst);
+    if (p == NULL) { return err("gpu_embed: bad handle"); }
+    if (!dequant_row(t, token, p, cols)) {
+        return err("gpu_embed: cannot dequantise the row");
+    }
+    return 0;
+}
+
+#else
+
+int64_t aig_gguf_gpu_available(void) { return 0; }
+int64_t aig_gguf_gpu_debug(void) { return 0; }
+int64_t aig_gguf_gpu_begin(void) { return 0; }
+int64_t aig_gguf_gpu_end(void) { return 0; }
+int64_t aig_gguf_gpu_ws(int64_t n) { (void)n; return -1; }
+int64_t aig_gguf_gpu_write(int64_t d, sl_f32 s) { (void)d; (void)s; return -1; }
+int64_t aig_gguf_gpu_read(int64_t s, sl_f32 d) { (void)s; (void)d; return -1; }
+int64_t aig_gguf_gpu_kv_new(int64_t a, int64_t b, int64_t c, int64_t d) {
+    (void)a; (void)b; (void)c; (void)d; return -1;
+}
+int64_t aig_gguf_gpu_kv_reset(int64_t kv) { (void)kv; return -1; }
+int64_t aig_gguf_gpu_norm(int64_t s, int64_t w, int64_t d, int64_t n,
+        double e) { (void)s; (void)w; (void)d; (void)n; (void)e; return -1; }
+int64_t aig_gguf_gpu_linear(int64_t h, int64_t b, int64_t s, int64_t d) {
+    (void)h; (void)b; (void)s; (void)d; return -1;
+}
+int64_t aig_gguf_gpu_linear2(int64_t a, int64_t b, int64_t c, int64_t d,
+        int64_t e, int64_t f, int64_t g) {
+    (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; return -1;
+}
+int64_t aig_gguf_gpu_linear3(int64_t a, int64_t b, int64_t c, int64_t d,
+        int64_t e, int64_t f, int64_t g, int64_t h, int64_t i, int64_t j) {
+    (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h;
+    (void)i; (void)j; return -1;
+}
+int64_t aig_gguf_gpu_rope(int64_t x, int64_t h, int64_t hd, int64_t c,
+        int64_t s, double sc) {
+    (void)x; (void)h; (void)hd; (void)c; (void)s; (void)sc; return -1;
+}
+int64_t aig_gguf_gpu_attn(int64_t kv, int64_t l, int64_t q, int64_t k,
+        int64_t v, int64_t o, int64_t sc, int64_t p, int64_t nh, int64_t nkv,
+        int64_t hd) {
+    (void)kv; (void)l; (void)q; (void)k; (void)v; (void)o; (void)sc;
+    (void)p; (void)nh; (void)nkv; (void)hd; return -1;
+}
+int64_t aig_gguf_gpu_silu_mul(int64_t g, int64_t u, int64_t n) {
+    (void)g; (void)u; (void)n; return -1;
+}
+int64_t aig_gguf_gpu_add(int64_t a, int64_t b, int64_t n) {
+    (void)a; (void)b; (void)n; return -1;
+}
+int64_t aig_gguf_gpu_embed(int64_t h, int64_t t, int64_t d) {
+    (void)h; (void)t; (void)d; return -1;
+}
+
+#endif
 
 /* ---- batch quantisation and batched linear ----------------------------- */
 

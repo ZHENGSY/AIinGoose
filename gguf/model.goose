@@ -28,6 +28,33 @@ struct LayerTensors {
     ffn_sub:   i64,  // BitNet: norm over silu(gate)*up, before down
 }
 
+// GPU-resident scratch: every field is a float offset into the C workspace,
+// plus the f16 K/V cache handle. `on` is false when the backend is absent.
+struct GpuCtx {
+    on:     bool,
+    kv:     i64,
+    x:      i64,
+    h:      i64,
+    q:      i64,
+    attn:   i64,
+    k:      i64,
+    v:      i64,
+    g1:     i64,
+    g3:     i64,
+    scores: i64,
+    cosh:   i64,
+    sinh:   i64,
+    lg:     i64,
+}
+
+fn zero_gpu() -> GpuCtx {
+    return GpuCtx {
+        on: false, kv: -1,
+        x: -1, h: -1, q: -1, attn: -1, k: -1, v: -1,
+        g1: -1, g3: -1, scores: -1, cosh: -1, sinh: -1, lg: -1,
+    };
+}
+
 struct QwenModel {
     cfg:      Spec,
     layers:   LayerTensors[MAX_LAYERS],
@@ -38,6 +65,7 @@ struct QwenModel {
     pos:      i64,  // next cache position
     kv:       i64,  // C-side f16 K/V cache handle
     inv_freq: f32[MAX_HEAD_DIM],
+    gpu:      GpuCtx,    // all-GPU token path when the backend is up
     mem:      f32[>..],  // the per-layer norm scales only
 }
 
@@ -97,6 +125,7 @@ fn load(path: const u8[:], ctx: i64) -> QwenModel {
         tok_emb:  0, out_norm: 0, out_w: 0,
         ctx:      0, pos: 0, kv: -1,
         inv_freq: [0.0; MAX_HEAD_DIM],
+        gpu:      zero_gpu(),
         mem:      [],
     };
 
@@ -196,11 +225,46 @@ fn load(path: const u8[:], ctx: i64) -> QwenModel {
         let e = (2.0 * (i as f32)) / cfg.head_dim;
         m.inv_freq[i] = 1.0 / pow(cfg.rope_base, e);
     }
+    gpu_setup(m);
     return m;
+}
+
+// Reserve the GPU workspace when the backend is on. All handles come from the
+// same buffer, and the f16 K/V cache lives there too, so a token is one
+// command buffer with no copies back to the CPU.
+fn gpu_setup(m: QwenModel&) {
+    if aig_gguf_gpu_available() == 0 { return; }
+    if m.cfg.qk_norm { return; }   // Qwen3's per-head norms have no GPU kernel
+
+    let cfg = m.cfg;
+    let half = cfg.head_dim / 2;
+    var g = zero_gpu();
+    g.x      = aig_gguf_gpu_ws(cfg.n_embd);
+    g.h      = aig_gguf_gpu_ws(cfg.n_embd);
+    g.q      = aig_gguf_gpu_ws(cfg.q_dim);
+    g.attn   = aig_gguf_gpu_ws(cfg.q_dim);
+    g.k      = aig_gguf_gpu_ws(cfg.kv_dim);
+    g.v      = aig_gguf_gpu_ws(cfg.kv_dim);
+    g.g1     = aig_gguf_gpu_ws(cfg.n_ff);
+    g.g3     = aig_gguf_gpu_ws(cfg.n_ff);
+    g.scores = aig_gguf_gpu_ws(cfg.n_head * m.ctx);
+    g.cosh   = aig_gguf_gpu_ws(half);
+    g.sinh   = aig_gguf_gpu_ws(half);
+    g.lg     = aig_gguf_gpu_ws(cfg.n_vocab);
+    let kv = aig_gguf_gpu_kv_new(cfg.n_layer, m.ctx, cfg.kv_dim, cfg.n_head_kv);
+    if g.x < 0 || g.h < 0 || g.q < 0 || g.attn < 0 || g.k < 0 || g.v < 0 ||
+            g.g1 < 0 || g.g3 < 0 || g.scores < 0 || g.cosh < 0 ||
+            g.sinh < 0 || g.lg < 0 || kv < 0 {
+        return;
+    }
+    g.kv = kv;
+    g.on = true;
+    m.gpu = g;
 }
 
 // Back to an empty context. The weights and the norm copies stay.
 fn reset(m: QwenModel&) {
     m.pos = 0;
+    if m.gpu.on { aig_gguf_gpu_kv_reset(m.gpu.kv); }
     if aig_gguf_kv_reset(m.kv) != 0 { fail("cannot reset the KV cache"); }
 }
