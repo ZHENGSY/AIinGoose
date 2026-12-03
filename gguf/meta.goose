@@ -34,7 +34,15 @@ fn meta_key(i: i64) -> u8[>..] {
     var buf: u8[>..] = [];
     buf.resize(128, 0);
     var n = aig_gguf_meta_key(i, buf[..]);
-    if n < 0 { n = 0; }
+    if n < 0 {
+        buf.resize(0, 0);
+        return buf;
+    }
+    if n > buf.len {
+        buf.resize(n, 0);
+        n = aig_gguf_meta_key(i, buf[..]);
+        if n < 0 { n = 0; }
+    }
     buf.resize(n, 0);
     return buf;
 }
@@ -116,7 +124,15 @@ fn tensor_name(i: i64) -> u8[>..] {
     var buf: u8[>..] = [];
     buf.resize(128, 0);
     var n = aig_gguf_tensor_name(i, buf[..]);
-    if n < 0 { n = 0; }
+    if n < 0 {
+        buf.resize(0, 0);
+        return buf;
+    }
+    if n > buf.len {
+        buf.resize(n, 0);
+        n = aig_gguf_tensor_name(i, buf[..]);
+        if n < 0 { n = 0; }
+    }
     buf.resize(n, 0);
     return buf;
 }

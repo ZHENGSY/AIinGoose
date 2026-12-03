@@ -159,6 +159,7 @@ static int32_t *g_qsum;
 static int64_t  g_qcap;
 
 static int      g_open;
+static int      g_raw;            /* open for inspection: no vocabulary build */
 
 static char    *g_vocab;          /* token byte strings, packed */
 static uint64_t g_vocab_used, g_vocab_cap;
@@ -2163,7 +2164,7 @@ static void free_state(void) {
     g_vocab_used = g_vocab_cap = 0;
     g_merges_used = g_merges_cap = 0;
     g_n_tok = 0; g_n_mg = 0; g_vhash_n = 0; g_mhash_n = 0;
-    g_n_special = 0; g_open = 0;
+    g_n_special = 0; g_open = 0; g_raw = 0;
     for (int i = 0; i < 256; i++) { g_byte_tok[i] = -1; }
 }
 
@@ -2221,8 +2222,9 @@ static int read_meta_token_type(Rd *r) {
     return 1;
 }
 
-int64_t aig_gguf_open(sl_u8 path) {
+static int64_t open_impl(sl_u8 path, int raw) {
     free_state();
+    g_raw = raw;
 #if defined(__ARM_FEATURE_DOTPROD)
     init_qh_tab();
 #endif
@@ -2367,6 +2369,9 @@ bad:
         }
     }
 
+    /* A probe stops here: it wants the tables, not a runnable vocabulary. */
+    if (raw) { g_open = 1; return 0; }
+
     /* vocabulary hash */
     if (g_n_tok <= 0 || g_n_tok > 1000000) {
         free_state(); return err("gguf: no usable vocabulary");
@@ -2440,6 +2445,12 @@ bad:
     g_open = 1;
     return 0;
 }
+
+int64_t aig_gguf_open(sl_u8 path) { return open_impl(path, 0); }
+
+/* Container and tensor tables only; used by the discovery probe on files
+ * whose tokenizer or architecture this build cannot run yet. */
+int64_t aig_gguf_open_raw(sl_u8 path) { return open_impl(path, 1); }
 
 int64_t aig_gguf_error(sl_u8 out) {
     int64_t n = (int64_t)strlen(g_err);

@@ -14,6 +14,7 @@ fn fail(what: u8[:]) {
 }
 
 extern fn aig_gguf_open(path: const u8[:]) -> i64;
+extern fn aig_gguf_open_raw(path: const u8[:]) -> i64;
 extern fn aig_gguf_close() -> i64;
 extern fn aig_gguf_linear(h: i64, bh: i64, x: const f32[:], dst: f32[:]) -> i64;
 extern fn aig_gguf_linear_batch(h: i64, bh: i64, x: const f32[:], batch: i64, x_stride: i64, dst: f32[:], dst_stride: i64) -> i64;

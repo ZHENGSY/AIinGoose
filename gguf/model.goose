@@ -45,6 +45,21 @@ fn zero_layer() -> LayerTensors {
     };
 }
 
+// Open the container alone, for probing. `load` adds the spec and bindings.
+fn open(path: const u8[:]) -> i64 {
+    return aig_gguf_open(path);
+}
+
+// Container and tensor tables only: no vocabulary, no architecture check.
+// Use this on a file whose tokenizer or family is not implemented yet.
+fn open_raw(path: const u8[:]) -> i64 {
+    return aig_gguf_open_raw(path);
+}
+
+fn close() -> i64 {
+    return aig_gguf_close();
+}
+
 // Open a GGUF checkpoint. `ctx` caps the window this engine keeps; 0 or a value
 // beyond the model's own training context uses the model's context length.
 fn load(path: const u8[:], ctx: i64) -> QwenModel {
