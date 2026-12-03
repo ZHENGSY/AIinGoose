@@ -87,8 +87,8 @@ optional-tensor work is not.
 
 ## 4. Quantisation gap
 
-The 12 supported block types cover most Q4/Q5/Q6/Q8 files. Missing types that
-appear in newer releases:
+The 14 supported block types cover most Q4/Q5/Q6/Q8 files plus the ternary
+blocks. Missing types that appear in newer releases:
 
 | type | notes | size |
 |---|---|---|
@@ -97,7 +97,22 @@ appear in newer releases:
 | MXFP4 | gpt-oss and other recent releases | S |
 | IQ4_NL / IQ4_XS | 4-bit non-linear; IQ4_NL needs a 16-entry table | S–M |
 | IQ1/IQ2/IQ3 family | grid/codebook tables from ggml; careful validation | M–L |
-| TQ1_0 / TQ2_0 | ternary; simple but another block layout | S–M |
+
+**TQ1_0 / TQ2_0 (types 34/35) are implemented.** The dequantiser reproduces
+the `dequantize_row_tq1_0` / `dequantize_row_tq2_0` emission order exactly
+(48 qs bytes as one 32-byte 5-plane sweep and one 16-byte 5-plane sweep, then
+four 4-value qh planes for TQ1_0; four 2-bit lanes per 32-byte group for
+TQ2_0), and the row dot groups the activation by 32 values in that same order.
+Verified at the tensor level: dequant matches the ggml reference byte-for-byte,
+and the row dot matches the f32 dot of the dequantised row to 1e-7.
+
+End-to-end logits on a requantised Qwen cannot gate these kernels: ternarising
+`ffn_down` destroys the model, so its logits are chaotic — llama.cpp run on the
+TQ1_0 file and on its own F16 dequantisation of that file agree only to cosine
+0.71. Real validation needs a BitNet checkpoint (TQ weights are its native
+weights), which also needs the BitNet forward (`attn_sub_norm` /`ffn_sub_norm`).
+That is stage-1 architecture work, tracked in
+[architecture-plan.md](architecture-plan.md) §5.
 
 Adding a type is mechanical once the reference dequantiser is in hand: one
 `deq_*`, one `dot_*_row`, and the three dispatch tables. IQ is the exception:

@@ -110,6 +110,8 @@ typedef struct { uint8_t *data; int64_t len; } sl_u8;
 #define GGUF_Q4_K 12
 #define GGUF_Q5_K 13
 #define GGUF_Q6_K 14
+#define GGUF_TQ1_0 34
+#define GGUF_TQ2_0 35
 
 typedef struct {
     char     name[96];
@@ -985,7 +987,8 @@ static int64_t type_block(uint32_t t) {
         return 32;
     }
     if (t == GGUF_Q2_K || t == GGUF_Q3_K || t == GGUF_Q4_K ||
-            t == GGUF_Q5_K || t == GGUF_Q6_K) {
+            t == GGUF_Q5_K || t == GGUF_Q6_K ||
+            t == GGUF_TQ1_0 || t == GGUF_TQ2_0) {
         return 256;
     }
     return 1;
@@ -1002,6 +1005,8 @@ static int64_t type_block_bytes(uint32_t t) {
     if (t == GGUF_Q4_K) { return 144; }
     if (t == GGUF_Q5_K) { return 176; }
     if (t == GGUF_Q6_K) { return 210; }
+    if (t == GGUF_TQ1_0) { return 54; }
+    if (t == GGUF_TQ2_0) { return 66; }
     return 0;
 }
 
@@ -1012,6 +1017,59 @@ static int64_t row_bytes(uint32_t t, int64_t cols) {
     int64_t blk = type_block(t), bb = type_block_bytes(t);
     if (bb == 0 || cols <= 0 || cols % blk != 0) { return -1; }
     return cols / blk * bb;
+}
+
+/* TQ1_0: 256 ternary values in 54 bytes, 1.6875 bpw. The 48 qs bytes pack five
+ * base-3 digits per byte, plane by plane: one 32-value plane sweep over the
+ * first 32 bytes, one 16-value sweep over the last 16, then four 4-value
+ * sweeps over the four qh bytes. This is the reference expansion order. */
+static void deq_tq1_0(const uint8_t *p, float *out, int64_t ne) {
+    static const uint16_t pow3[5] = {1, 3, 9, 27, 81};
+    for (int64_t b = 0; b < ne / 256; b++) {
+        const uint8_t *qs = p + b * 54;
+        const uint8_t *qh = qs + 48;
+        float d = f16_to_f32((uint16_t)(qs[52] | (qs[53] << 8)));
+        float *y = out + b * 256;
+        for (int n = 0; n < 5; n++) {
+            for (int m = 0; m < 32; m++) {
+                uint8_t q = (uint8_t)(qs[m] * pow3[n]);
+                int xi = ((uint16_t)q * 3) >> 8;
+                *y++ = (float)(xi - 1) * d;
+            }
+        }
+        for (int n = 0; n < 5; n++) {
+            for (int m = 0; m < 16; m++) {
+                uint8_t q = (uint8_t)(qs[32 + m] * pow3[n]);
+                int xi = ((uint16_t)q * 3) >> 8;
+                *y++ = (float)(xi - 1) * d;
+            }
+        }
+        for (int n = 0; n < 4; n++) {
+            for (int j = 0; j < 4; j++) {
+                uint8_t q = (uint8_t)(qh[j] * pow3[n]);
+                int xi = ((uint16_t)q * 3) >> 8;
+                *y++ = (float)(xi - 1) * d;
+            }
+        }
+    }
+}
+
+/* TQ2_0: 256 values in 66 bytes, 2.0625 bpw. Each byte holds four 2-bit values,
+ * one for each of four consecutive 32-value groups; the value is (q - 1) * d. */
+static void deq_tq2_0(const uint8_t *p, float *out, int64_t ne) {
+    for (int64_t b = 0; b < ne / 256; b++) {
+        const uint8_t *qs = p + b * 66;
+        float d = f16_to_f32((uint16_t)(qs[64] | (qs[65] << 8)));
+        float *y = out + b * 256;
+        for (int j = 0; j < 64; j += 32) {
+            for (int l = 0; l < 4; l++) {
+                for (int m = 0; m < 32; m++) {
+                    int q = (qs[j + m] >> (2 * l)) & 3;
+                    *y++ = (float)(q - 1) * d;
+                }
+            }
+        }
+    }
 }
 
 /* Expand one row of a tensor into f32. Used for the token embedding, whose
@@ -1039,6 +1097,8 @@ static int dequant_row(const Tensor *t, int64_t row, float *dst, int64_t cols) {
         case GGUF_Q4_K: deq_q4_K(p, dst, cols); return 1;
         case GGUF_Q5_K: deq_q5_K(p, dst, cols); return 1;
         case GGUF_Q6_K: deq_q6_K(p, dst, cols); return 1;
+        case GGUF_TQ1_0: deq_tq1_0(p, dst, cols); return 1;
+        case GGUF_TQ2_0: deq_tq2_0(p, dst, cols); return 1;
         default: return 0;
     }
 }
@@ -1047,7 +1107,8 @@ static int type_supported(uint32_t t) {
     return t == GGUF_F32 || t == GGUF_F16 || t == GGUF_Q4_0 ||
         t == GGUF_Q4_1 || t == GGUF_Q5_0 || t == GGUF_Q5_1 ||
         t == GGUF_Q8_0 || t == GGUF_Q2_K || t == GGUF_Q3_K ||
-        t == GGUF_Q4_K || t == GGUF_Q5_K || t == GGUF_Q6_K;
+        t == GGUF_Q4_K || t == GGUF_Q5_K || t == GGUF_Q6_K ||
+        t == GGUF_TQ1_0 || t == GGUF_TQ2_0;
 }
 
 /* ---- generic metadata and tensor tables --------------------------------- *
@@ -1419,6 +1480,81 @@ static float dot_q6_K_row(const uint8_t *row, int64_t cols,
     return y;
 }
 
+/* TQ1_0 row: ternary weights, so the dot is a signed sum of the q8 activation
+ * per 32-value group. The groups follow the dequantiser's expansion order, so
+ * the eight groups of a super-block are addressed in that order too. */
+static float dot_tq1_0_row(const uint8_t *row, int64_t cols,
+        const int8_t *qx, const float *qdx) {
+    static const uint16_t pow3[5] = {1, 3, 9, 27, 81};
+    float y = 0.0f;
+    for (int64_t blk = 0; blk < cols / 256; blk++) {
+        const uint8_t *p = row + blk * 54;
+        const uint8_t *qh = p + 48;
+        float d = f16_to_f32((uint16_t)(p[52] | (p[53] << 8)));
+        const int8_t *x = qx + blk * 256;
+        int32_t acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+        /* five 32-value planes: the first 32 qs bytes */
+        for (int n = 0; n < 5; n++) {
+            int32_t s = 0;
+            for (int m = 0; m < 32; m++) {
+                int xi = ((uint16_t)(uint8_t)(p[m] * pow3[n]) * 3) >> 8;
+                s += (xi - 1) * (int)x[n * 32 + m];
+            }
+            acc[n] += s;
+        }
+        /* five 16-value planes: the last 16 qs bytes, two planes per group */
+        for (int n = 0; n < 5; n++) {
+            int32_t s = 0;
+            for (int m = 0; m < 16; m++) {
+                int xi = ((uint16_t)(uint8_t)(p[32 + m] * pow3[n]) * 3) >> 8;
+                s += (xi - 1) * (int)x[160 + n * 16 + m];
+            }
+            acc[5 + n / 2] += s;
+        }
+        /* the last 16 values, four per qh byte, all in the eighth group */
+        for (int n = 0; n < 4; n++) {
+            for (int j = 0; j < 4; j++) {
+                int xi = ((uint16_t)(uint8_t)(qh[j] * pow3[n]) * 3) >> 8;
+                acc[7] += (xi - 1) * (int)x[240 + n * 4 + j];
+            }
+        }
+        for (int g = 0; g < 8; g++) {
+            y += d * qdx[blk * 8 + g] * (float)acc[g];
+        }
+    }
+    return y;
+}
+
+/* TQ2_0 row: 2-bit ternary, four 32-value groups per 32 qs bytes. */
+static float dot_tq2_0_row(const uint8_t *row, int64_t cols,
+        const int8_t *qx, const float *qdx) {
+    float y = 0.0f;
+    for (int64_t blk = 0; blk < cols / 256; blk++) {
+        const uint8_t *p = row + blk * 66;
+        float d = f16_to_f32((uint16_t)(p[64] | (p[65] << 8)));
+        const int8_t *x = qx + blk * 256;
+        int32_t acc[8];
+        for (int g = 0; g < 8; g++) { acc[g] = 0; }
+        for (int j = 0; j < 64; j += 32) {
+            int g0 = (j / 32) * 4;
+            for (int l = 0; l < 4; l++) {
+                const int8_t *xg = x + g0 * 32 + l * 32;
+                int32_t s = 0;
+                for (int m = 0; m < 32; m++) {
+                    int q = (p[j + m] >> (2 * l)) & 3;
+                    s += (q - 1) * (int)xg[m];
+                }
+                acc[g0 + l] += s;
+            }
+        }
+        for (int g = 0; g < 8; g++) {
+            y += d * qdx[blk * 8 + g] * (float)acc[g];
+        }
+    }
+    return y;
+}
+
 /* Q4_0 row: 32 values, 4-bit q in 0..15 minus 8. The dot needs the block sum
  * of the activation for the constant term. */
 static float dot_q4_0_row(const uint8_t *row, int64_t cols,
@@ -1771,6 +1907,8 @@ int64_t aig_gguf_linear(int64_t h, int64_t bh, sl_f32 x, sl_f32 dst) {
             case GGUF_Q4_K: s = dot_q4_K_row(row, cols, g_qx, g_qdx, g_qsum); break;
             case GGUF_Q5_K: s = dot_q5_K_row(row, cols, g_qx, g_qdx, g_qsum); break;
             case GGUF_Q6_K: s = dot_q6_K_row(row, cols, g_qx, g_qdx); break;
+            case GGUF_TQ1_0: s = dot_tq1_0_row(row, cols, g_qx, g_qdx); break;
+            case GGUF_TQ2_0: s = dot_tq2_0_row(row, cols, g_qx, g_qdx); break;
             default: s = 0.0f; break;
         }
         out[r] = s + (bias ? bias[r] : 0.0f);
@@ -1913,6 +2051,14 @@ int64_t aig_gguf_linear_batch(int64_t h, int64_t bh, sl_f32 x,
                     break;
                 case GGUF_Q6_K:
                     s = dot_q6_K_row(row, cols,
+                        g_qx_b + tb * cols, g_qdx_b + tb * (cols / 32));
+                    break;
+                case GGUF_TQ1_0:
+                    s = dot_tq1_0_row(row, cols,
+                        g_qx_b + tb * cols, g_qdx_b + tb * (cols / 32));
+                    break;
+                case GGUF_TQ2_0:
+                    s = dot_tq2_0_row(row, cols,
                         g_qx_b + tb * cols, g_qdx_b + tb * (cols / 32));
                     break;
                 default: s = 0.0f; break;

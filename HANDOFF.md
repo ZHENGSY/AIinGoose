@@ -102,6 +102,13 @@ prompt（"The capital of France is"）上六种格式全部 cosine ≥ 0.999 且
 | P3 mmap | `97d8502` | `open + fstat + mmap(PROT_READ,MAP_PRIVATE)` 替换 `fopen + malloc + fread`；`munmap + close` 替换 `free(g_file)` | 热 load 17-19 ms，所有功能不变 |
 | P4 KV f16 | `084730f` | KvCache 移到 C（per-model 句柄），`_Float16` head-major `[layer][head][pos][dim]`；`kv_new/reset/write/dots_kv/accum_kv`；Goose `mem` 只留 norm | vs llama.cpp cosine 0.99924（f32 0.99915），top-1 40 相同；decode 长上下文 +73% |
 | P5 格式覆盖 | `a32ab19` | 新增 Q4_0/Q4_1/Q5_1/Q2_K/Q3_K/Q5_K 的 dequant 与 row dot（Q4_0/Q4_1/Q5_1/Q5_K 有 NEON，Q2_K/Q3_K 标量），`type_block` / `type_block_bytes` / `type_supported` 与两条 dispatch 同步 | 六种格式各自与 llama.cpp 比：高置信 prompt cosine ≥ 0.999、top-1 全同；全套 `tests/run.sh` 绿（用 Q5_K_M 替代模型） |
+| TQ1_0 / TQ2_0（三元） | 本次提交 | types 34/35，54 B / 66 B per 256 值；dequant 与 row dot 进 `type_block` / `type_block_bytes` / `type_supported` 和两条 dispatch | 张量级：dequant 与 ggml `dequantize_row_tq{1,2}_0` 逐字节一致；row dot 与反量化行的 f32 dot 差 1e-7。端到端 logits 待 BitNet checkpoint（见下） |
+
+**TQ 端到端验证为何暂缓**：把 Q4_K_M 的 `ffn_down` 三元化后模型已被破坏，logits 进入混沌区——
+llama.cpp 在 TQ1_0 文件上、与它自己对同一文件的 F16 反量化上跑，cosine 只有 0.71。
+本引擎对该 TQ1_0 文件与 llama.cpp 的 cosine 0.80（比 llama 自比还高），说明差异来自混沌而非内核。
+真正的验收要用 BitNet 权重（TQ 是它的原生格式），而 BitNet forward 还差
+`attn_sub_norm` / `ffn_sub_norm`（stage-1 架构工作）。
 
 ## C 层核心数据结构
 

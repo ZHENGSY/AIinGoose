@@ -205,6 +205,13 @@ Plan: TQ1_0/TQ2_0 kernel + dequant (1–2 EW), Llama forward reuse + tokenizer
 (already in stage 1), validation against bitnet.cpp/llama.cpp logits (1 EW).
 If I2_S is needed, +1–2 EW.
 
+*Done so far:* the TQ1_0 and TQ2_0 blocks are read and dot-multiplied in the C
+seam (types 34/35, 54 and 66 bytes per 256 values). The dequantiser matches
+`dequantize_row_tq1_0` / `dequantize_row_tq2_0` byte-for-byte and each row dot
+matches the f32 dot of the dequantised row to 1e-7. Remaining: the BitNet
+forward (`attn_sub_norm`, `ffn_sub_norm`) and a real BitNet checkpoint to gate
+the logits end to end.
+
 ## 6. Recommended order
 
 1. **Stage 0** — the skeleton split. It makes every later family cheaper and

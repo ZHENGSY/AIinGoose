@@ -474,8 +474,8 @@ while m.pos < cfg.n_ctx {
 3. **Facilities** — done (byte tokenizer, generation). Next: one tokenizer
    interface shared by the byte and BPE implementations.
 4. **GGUF** — done for Qwen2 across F32 / F16 / Q4_0 / Q4_1 / Q5_0 / Q5_1 /
-   Q8_0 / Q2_K / Q3_K / Q4_K / Q5_K / Q6_K. Next: more architectures (Llama,
-   Gemma) and a GPU (Metal) backend.
+   Q8_0 / Q2_K / Q3_K / Q4_K / Q5_K / Q6_K and the ternary TQ1_0 / TQ2_0.
+   Next: more architectures (Llama, Gemma, BitNet) and a GPU (Metal) backend.
 5. **CLI / TUI** — done. Next: streaming output and the GGUF path in the TUI.
 
 ## License
