@@ -27,6 +27,17 @@ fn rope_head(xs: f32[:], base: i64, half: i64,
     }
 }
 
+// Qwen3 normalises each head of Q and K over its own width, before RoPE.
+fn qk_norm_heads(x: f32[:], heads: i64, hd: i64, weight: const f32[:],
+        tmp: f32[:], eps: f32) {
+    for head in heads {
+        let base = head * hd;
+        tensor::rms_norm_weighted_rows_into_raw(tmp, x[base..base + hd],
+            weight, hd, eps);
+        for j in hd { x[base + j] = tmp[j]; }
+    }
+}
+
 // One token at `m.pos`, writing `n_vocab` logits. Advances the position and
 // appends K/V to the cache, exactly like engine::forward_into.
 fn forward_into(m: QwenModel&, token: i64, logits: f32[:]) {
@@ -35,6 +46,7 @@ fn forward_into(m: QwenModel&, token: i64, logits: f32[:]) {
     let nf = cfg.n_ff;
     let hd = cfg.head_dim;
     let half = hd / 2;
+    let qd = cfg.q_dim;
     let kv_dim = cfg.kv_dim;
     let nh = cfg.n_head;
     let nkv = cfg.n_head_kv;
@@ -47,19 +59,20 @@ fn forward_into(m: QwenModel&, token: i64, logits: f32[:]) {
 
     var mem = m.mem[..];
 
-    // x ne | h ne | q ne | attn ne | k kv | v kv | g1 nf | g3 nf |
-    // cos half | sin half | scores ctx
+    // x ne | h ne | q qd | attn qd | k kv | v kv | g1 nf | g3 nf |
+    // norm hd | cos half | sin half | scores ctx
     var scratch: f32[>..] = [];
-    scratch.resize(4 * ne + 2 * kv_dim + 2 * nf + 2 * half + m.ctx, 0.0);
+    scratch.resize(2 * ne + 2 * qd + 2 * kv_dim + 2 * nf + hd + 2 * half + m.ctx, 0.0);
     var off: i64 = 0;
     var x = scratch[off..off + ne];            off += ne;
     var h = scratch[off..off + ne];            off += ne;
-    var q = scratch[off..off + ne];            off += ne;
-    var attn = scratch[off..off + ne];         off += ne;
+    var q = scratch[off..off + qd];            off += qd;
+    var attn = scratch[off..off + qd];         off += qd;
     var k = scratch[off..off + kv_dim];        off += kv_dim;
     var v = scratch[off..off + kv_dim];        off += kv_dim;
     var g1 = scratch[off..off + nf];           off += nf;
     var g3 = scratch[off..off + nf];           off += nf;
+    var norm1 = scratch[off..off + hd];        off += hd;
     var cos_t = scratch[off..off + half];      off += half;
     var sin_t = scratch[off..off + half];      off += half;
     var scores = scratch[off..off + m.ctx];
@@ -86,9 +99,15 @@ fn forward_into(m: QwenModel&, token: i64, logits: f32[:]) {
         aig_gguf_linear(lt.wk, lt.bk, h, k);
         aig_gguf_linear(lt.wv, lt.bv, h, v);
 
+        if cfg.qk_norm {
+            let qb = (2 * cfg.n_layer + 1) * ne + l * 2 * hd;
+            qk_norm_heads(q, nh, hd, mem[qb..qb + hd], norm1, cfg.eps);
+            qk_norm_heads(k, nkv, hd, mem[qb + hd..qb + 2 * hd], norm1, cfg.eps);
+        }
+
         for head in nh { rope_head(q, head * hd, half, cos_t, sin_t); }
         for head in nkv { rope_head(k, head * hd, half, cos_t, sin_t); }
-        for j in ne { q[j] = q[j] * scale; }
+        for j in qd { q[j] = q[j] * scale; }
 
         // Head-major cache in C, f16: one head's rows are contiguous over
         // positions, so the score pass is a plain matvec.
@@ -136,6 +155,7 @@ fn forward_batch_into(m: QwenModel&, tokens: const i64[:], chunk: i64,
     let nf = cfg.n_ff;
     let hd = cfg.head_dim;
     let half = hd / 2;
+    let qd = cfg.q_dim;
     let kv_dim = cfg.kv_dim;
     let nh = cfg.n_head;
     let nkv = cfg.n_head_kv;
@@ -150,25 +170,29 @@ fn forward_batch_into(m: QwenModel&, tokens: const i64[:], chunk: i64,
 
     // Batch scratch: every activation is [chunk, dim] row-major, so token t
     // lives at offset t * dim. Layout:
-    //   x_b, h_b, q_b, attn_b : chunk * ne   (4 blocks of ne each)
+    //   x_b, h_b              : chunk * ne   (2 blocks of ne each)
+    //   q_b, attn_b           : chunk * qd   (2 blocks of qd each)
     //   k_b, v_b              : chunk * kv   (2 blocks of kv_dim)
     //   g1_b, g3_b            : chunk * nf   (2 blocks of nf)
     //   out_chunk             : chunk * vocab (one linear's output)
+    //   norm1                 : hd            (per-head scratch)
     //   cos_t, sin_t          : half          (per-token recalc)
     //   scores                : ctx           (per-token reuse)
     var scratch: f32[>..] = [];
-    let total = chunk * (4 * ne + 2 * kv_dim + 2 * nf + cfg.n_vocab) + 2 * half + m.ctx;
+    let total = chunk * (2 * ne + 2 * qd + 2 * kv_dim + 2 * nf + cfg.n_vocab) +
+        hd + 2 * half + m.ctx;
     scratch.resize(total, 0.0);
     var off: i64 = 0;
     var x_b       = scratch[off..off + chunk * ne];           off += chunk * ne;
     var h_b       = scratch[off..off + chunk * ne];           off += chunk * ne;
-    var q_b       = scratch[off..off + chunk * ne];           off += chunk * ne;
-    var attn_b    = scratch[off..off + chunk * ne];          off += chunk * ne;
+    var q_b       = scratch[off..off + chunk * qd];           off += chunk * qd;
+    var attn_b    = scratch[off..off + chunk * qd];           off += chunk * qd;
     var k_b       = scratch[off..off + chunk * kv_dim];       off += chunk * kv_dim;
     var v_b       = scratch[off..off + chunk * kv_dim];       off += chunk * kv_dim;
     var g1_b      = scratch[off..off + chunk * nf];           off += chunk * nf;
     var g3_b      = scratch[off..off + chunk * nf];           off += chunk * nf;
     var out_chunk = scratch[off..off + chunk * cfg.n_vocab];  off += chunk * cfg.n_vocab;
+    var norm1     = scratch[off..off + hd];                   off += hd;
     var cos_t     = scratch[off..off + half];                 off += half;
     var sin_t     = scratch[off..off + half];                 off += half;
     var scores    = scratch[off..off + m.ctx];
@@ -191,7 +215,7 @@ fn forward_batch_into(m: QwenModel&, tokens: const i64[:], chunk: i64,
 
         // all three attention projections in one shot
         aig_gguf_linear_batch(lt.wq, lt.bq, h_b, chunk, ne,
-            q_b, ne);
+            q_b, qd);
         aig_gguf_linear_batch(lt.wk, lt.bk, h_b, chunk, ne,
             k_b, kv_dim);
         aig_gguf_linear_batch(lt.wv, lt.bv, h_b, chunk, ne,
@@ -208,12 +232,18 @@ fn forward_batch_into(m: QwenModel&, tokens: const i64[:], chunk: i64,
                 sin_t[i] = sin(a);
             }
 
-            var qt = q_b[t * ne..t * ne + ne];
+            var qt = q_b[t * qd..t * qd + qd];
             var kt = k_b[t * kv_dim..t * kv_dim + kv_dim];
+
+            if cfg.qk_norm {
+                let qb = (2 * cfg.n_layer + 1) * ne + l * 2 * hd;
+                qk_norm_heads(qt, nh, hd, mem[qb..qb + hd], norm1, cfg.eps);
+                qk_norm_heads(kt, nkv, hd, mem[qb + hd..qb + 2 * hd], norm1, cfg.eps);
+            }
 
             for head in nh { rope_head(qt, head * hd, half, cos_t, sin_t); }
             for head in nkv { rope_head(kt, head * hd, half, cos_t, sin_t); }
-            for j in ne { qt[j] = qt[j] * scale; }
+            for j in qd { qt[j] = qt[j] * scale; }
 
             // append K / V to the f16 head-major cache at position tp
             aig_gguf_kv_write(m.kv, l, tp, kt,
@@ -229,12 +259,12 @@ fn forward_batch_into(m: QwenModel&, tokens: const i64[:], chunk: i64,
                 tensor::softmax_in_place_raw(scores[0..tp + 1]);
                 aig_gguf_accum_kv(m.kv, l, kvh, scores[0..tp + 1],
                     tp + 1,
-                    attn_b[t * ne + head * hd..t * ne + head * hd + hd]);
+                    attn_b[t * qd + head * hd..t * qd + head * hd + hd]);
             }
         }
 
         // attention output projection over the whole chunk
-        aig_gguf_linear_batch(lt.wo, -1, attn_b, chunk, ne, h_b, ne);
+        aig_gguf_linear_batch(lt.wo, -1, attn_b, chunk, qd, h_b, ne);
         tensor::add_in_place_raw(x_b, h_b);
 
         // --- SwiGLU feed-forward ---

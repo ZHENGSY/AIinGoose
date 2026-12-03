@@ -21,6 +21,7 @@ struct LayerTensors {
     wk:        i64, bk: i64,
     wv:        i64, bv: i64,
     wo:        i64,
+    q_norm:    i64, k_norm: i64,
     ff_norm:   i64,
     w1:        i64, w3: i64, w2: i64,
 }
@@ -41,6 +42,7 @@ struct QwenModel {
 fn zero_layer() -> LayerTensors {
     return LayerTensors {
         attn_norm: 0, wq: 0, bq: 0, wk: 0, bk: 0, wv: 0, bv: 0, wo: 0,
+        q_norm:    0, k_norm: 0,
         ff_norm:   0, w1: 0, w3: 0, w2: 0,
     };
 }
@@ -102,6 +104,8 @@ fn load(path: const u8[:], ctx: i64) -> QwenModel {
         lt.wv = tensor_find(str("blk.", l, ".attn_v.weight")[..]);
         lt.bv = tensor_find(str("blk.", l, ".attn_v.bias")[..]);
         lt.wo = tensor_find(str("blk.", l, ".attn_output.weight")[..]);
+        lt.q_norm = tensor_find(str("blk.", l, ".attn_q_norm.weight")[..]);
+        lt.k_norm = tensor_find(str("blk.", l, ".attn_k_norm.weight")[..]);
         lt.ff_norm = tensor_find(str("blk.", l, ".ffn_norm.weight")[..]);
         lt.w1 = tensor_find(str("blk.", l, ".ffn_gate.weight")[..]);
         lt.w3 = tensor_find(str("blk.", l, ".ffn_up.weight")[..]);
@@ -121,7 +125,8 @@ fn load(path: const u8[:], ctx: i64) -> QwenModel {
     m.kv = kv;
 
     let ne = cfg.n_embd;
-    m.mem.resize((2 * cfg.n_layer + 1) * ne, 0.0);
+    let hd = cfg.head_dim;
+    m.mem.resize((2 * cfg.n_layer + 1) * ne + 2 * cfg.n_layer * hd, 0.0);
 
     // Copies of the norm scales: they are read on every token, so keeping them
     // in Goose memory costs 176 KB and saves three C calls per layer.
@@ -135,6 +140,19 @@ fn load(path: const u8[:], ctx: i64) -> QwenModel {
     let ob = 2 * cfg.n_layer * ne;
     var wo = m.mem[ob..ob + ne];
     aig_gguf_copy(m.out_norm, wo);
+
+    // QK-norm weights, one head-sized vector each, after the final norm.
+    let qb = (2 * cfg.n_layer + 1) * ne;
+    for l in cfg.n_layer {
+        let base = qb + l * 2 * hd;
+        if m.layers[l].q_norm >= 0 {
+            var wq = m.mem[base..base + hd];
+            var wk = m.mem[base + hd..base + 2 * hd];
+            aig_gguf_copy(m.layers[l].q_norm, wq);
+            aig_gguf_copy(m.layers[l].k_norm, wk);
+        }
+    }
+    m.cfg.qk_norm = m.layers[0].q_norm >= 0 && m.layers[0].k_norm >= 0;
 
     // RoPE frequencies, computed once.
     let half = cfg.head_dim / 2;

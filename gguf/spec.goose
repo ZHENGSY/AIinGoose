@@ -36,12 +36,14 @@ struct Spec {
     n_ff:      i64,
     n_ctx:     i64,
     head_dim:  i64,
+    q_dim:     i64,
     kv_dim:    i64,
     eps:       f32,
     rope_base: f32,
     eos:       i64,
     bos:       i64,
     add_bos:   i64,
+    qk_norm:   bool,
 }
 
 fn same(a: const u8[:], b: const u8[:]) -> bool {
@@ -121,13 +123,15 @@ fn read_spec() -> Spec {
         n_layer:   meta_int_pref(p[..], "block_count"),
         n_ff:      meta_int_pref(p[..], "feed_forward_length"),
         n_ctx:     meta_int_pref(p[..], "context_length"),
-        head_dim:  0,
+        head_dim:  meta_int_pref(p[..], "attention.key_length"),
+        q_dim:     0,
         kv_dim:    0,
         eps:       meta_float_pref(p[..], "attention.layer_norm_rms_epsilon"),
         rope_base: meta_float_pref(p[..], "rope.freq_base"),
         eos:       meta_int("tokenizer.ggml.eos_token_id"),
         bos:       meta_int("tokenizer.ggml.bos_token_id"),
         add_bos:   meta_int("tokenizer.ggml.add_bos_token"),
+        qk_norm:   false,
     };
     if s.add_bos < 0 { s.add_bos = 0; }
 
@@ -139,10 +143,16 @@ fn read_spec() -> Spec {
             s.n_ctx < 1 || s.n_vocab < 1 {
         fail("gguf: the file is missing model dimensions");
     }
-    if s.n_embd % s.n_head != 0 || s.n_head % s.n_head_kv != 0 {
+    if s.n_head % s.n_head_kv != 0 {
         fail("gguf: inconsistent attention dimensions");
     }
-    s.head_dim = s.n_embd / s.n_head;
+    if s.head_dim <= 0 {
+        if s.n_embd % s.n_head != 0 {
+            fail("gguf: the head size is not in the file and does not divide");
+        }
+        s.head_dim = s.n_embd / s.n_head;
+    }
+    s.q_dim = s.n_head * s.head_dim;
     s.kv_dim = s.n_head_kv * s.head_dim;
     if s.head_dim < 2 || s.head_dim / 2 > MAX_HEAD_DIM {
         fail("gguf: the model's head size is out of range");
