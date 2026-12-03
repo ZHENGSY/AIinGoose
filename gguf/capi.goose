@@ -56,6 +56,24 @@ extern fn aig_gguf_piece(id: i64, out: u8[:]) -> i64;
 extern fn aig_gguf_error(out: u8[:]) -> i64;
 extern fn aig_gguf_save_f32(path: const u8[:], data: const f32[:]) -> i64;
 
+// The container, generically: every metadata entry and every tensor, by name.
+// The Goose side owns the architecture spec; C only reports what the file says.
+extern fn aig_gguf_meta_count() -> i64;
+extern fn aig_gguf_meta_key(i: i64, out: u8[:]) -> i64;
+extern fn aig_gguf_meta_type(i: i64) -> i64;
+extern fn aig_gguf_meta_u64(i: i64) -> i64;
+extern fn aig_gguf_meta_f64(i: i64) -> f64;
+extern fn aig_gguf_meta_str(i: i64, out: u8[:]) -> i64;
+extern fn aig_gguf_meta_array_type(i: i64) -> i64;
+extern fn aig_gguf_meta_array_len(i: i64) -> i64;
+extern fn aig_gguf_meta_find(key: const u8[:]) -> i64;
+extern fn aig_gguf_tensor_count() -> i64;
+extern fn aig_gguf_tensor_name(i: i64, out: u8[:]) -> i64;
+extern fn aig_gguf_tensor_nd(i: i64) -> i64;
+extern fn aig_gguf_tensor_dim(i: i64, d: i64) -> i64;
+extern fn aig_gguf_tensor_type(i: i64) -> i64;
+extern fn aig_gguf_tensor_find(name: const u8[:]) -> i64;
+
 // Write a logits vector raw, for tests that compare against a reference.
 fn save_f32(path: const u8[:], data: const f32[:]) -> i64 {
     return aig_gguf_save_f32(path, data);

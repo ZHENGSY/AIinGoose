@@ -13,6 +13,7 @@
 //
 // Files:
 //   capi.goose       the C seam: Config, extern fns, roles
+//   meta.goose       generic metadata and tensor tables
 //   model.goose      QwenModel, loading, reset
 //   forward.goose    one token through a Qwen2 checkpoint
 //   tokenizer.goose  the checkpoint's byte-level BPE vocabulary
@@ -25,6 +26,7 @@ namespace gguf;
 import std;
 import tensor from "../tensor";
 import capi;
+import meta;
 import model;
 import forward;
 import tokenizer;

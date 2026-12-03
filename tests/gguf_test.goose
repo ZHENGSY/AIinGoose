@@ -79,6 +79,26 @@ fn main() {
     check("head dim divides the width",
         m.cfg.head_dim > 0 && m.cfg.n_embd == m.cfg.n_head * m.cfg.head_dim);
 
+    // --- container metadata -------------------------------------------------
+    let arch = gguf::meta_str_of("general.architecture");
+    check("metadata exposes the architecture", eq_bytes(arch[..], "qwen2"));
+    check("metadata lookup misses cleanly",
+        gguf::meta_find("aigoose.no.such.key") < 0);
+    check("metadata exposes the block count",
+        gguf::meta_u64_of("qwen2.block_count") == m.cfg.n_layer);
+    check("metadata exposes the context length",
+        gguf::meta_u64_of("qwen2.context_length") == m.cfg.n_ctx);
+
+    let emb = gguf::tensor_find("token_embd.weight");
+    check("tensor table finds the embedding", emb >= 0);
+    check("tensor table exposes the embedding shape",
+        emb >= 0 && gguf::tensor_dim(emb, 0) == m.cfg.n_embd &&
+        gguf::tensor_dim(emb, 1) == m.cfg.n_vocab);
+    check("tensor table exposes a known type",
+        emb >= 0 && gguf::tensor_type(emb) >= 0 && gguf::tensor_type(emb) <= 14);
+    check("tensor count is plausible",
+        gguf::tensor_count() > m.cfg.n_layer * 9);
+
     // --- tokenizer ----------------------------------------------------------
     let plain = "Name three primary colors.";
     let ids = gguf::encode(plain);

@@ -131,6 +131,21 @@ typedef struct {
     const uint8_t *data;  /* into g_file, at the start of the tensor */
 } Tensor;
 
+/* ---- metadata, kept generically ---------------------------------------- *
+ * The C side no longer decides which keys matter: it records every scalar,
+ * string and array header, and the Goose side reads the spec from them. String
+ * values point into the mapping, which stays alive for the model's lifetime. */
+typedef struct {
+    char        key[96];
+    uint32_t    type;
+    uint64_t    u;       /* integer / bool value, sign-extended */
+    double      f;       /* float32 / float64 value */
+    const char *s;       /* string value, into g_file */
+    int64_t     slen;
+    uint32_t    arr_type;
+    int64_t     arr_len; /* -1 when the entry is not an array */
+} Meta;
+
 /* ---- process state ------------------------------------------------------ */
 
 static uint8_t *g_file;      /* mmap base; the whole GGUF file stays mapped */
@@ -140,6 +155,9 @@ static uint64_t g_data_off;
 
 static Tensor  *g_ts;
 static int64_t  g_nt;
+
+static Meta    *g_meta;
+static int64_t  g_n_meta, g_meta_cap;
 
 /* Activation quantisation, one Q8_0 block per 32 columns. Reused by every
  * projection and rebuilt per call; no per-thread state is needed because the
@@ -213,6 +231,7 @@ static int skip_n(Rd *r, uint64_t n) { return rd_bytes(r, NULL, n); }
 static int rd_u32(Rd *r, uint32_t *v) { return rd_bytes(r, v, 4); }
 static int rd_u64(Rd *r, uint64_t *v) { return rd_bytes(r, v, 8); }
 static int rd_f32(Rd *r, float *v)    { return rd_bytes(r, v, 4); }
+static int rd_f64(Rd *r, double *v)   { return rd_bytes(r, v, 8); }
 static int rd_u8v(Rd *r, uint8_t *v)  { return rd_bytes(r, v, 1); }
 
 /* A string is a pointer into the mapped file; nothing is copied here. */
@@ -250,6 +269,52 @@ static int skip_val(Rd *r, uint32_t t) {
 static int key_is(const char *k, uint64_t n, const char *lit) {
     uint64_t m = (uint64_t)strlen(lit);
     return n == m && memcmp(k, lit, (size_t)m) == 0;
+}
+
+/* ---- generic metadata table -------------------------------------------- */
+
+static Meta *meta_push(const char *k, uint64_t klen) {
+    if (g_n_meta >= g_meta_cap) {
+        int64_t nc = g_meta_cap ? g_meta_cap * 2 : 64;
+        Meta *nm = (Meta *)realloc(g_meta, (size_t)nc * sizeof(Meta));
+        if (!nm) { return NULL; }
+        g_meta = nm;
+        g_meta_cap = nc;
+    }
+    Meta *m = &g_meta[g_n_meta++];
+    memset(m, 0, sizeof(*m));
+    uint64_t copy = klen < sizeof(m->key) - 1 ? klen : sizeof(m->key) - 1;
+    memcpy(m->key, k, (size_t)copy);
+    m->key[copy] = 0;
+    m->arr_len = -1;
+    return m;
+}
+
+/* Read one scalar value into its metadata entry. Arrays and strings are
+ * handled separately: the string points into the mapping, the array keeps its
+ * shape and is skipped (the tokenizer arrays are the exception). */
+static int meta_scalar(Rd *r, Meta *m) {
+    switch (m->type) {
+        case 0: { uint8_t v;   if (!rd_u8v(r, &v)) { return 0; } m->u = v; break; }
+        case 1: { int8_t v;    if (!rd_bytes(r, &v, 1)) { return 0; }
+                  m->u = (uint64_t)(int64_t)v; break; }
+        case 2: { uint16_t v;  if (!rd_bytes(r, &v, 2)) { return 0; } m->u = v; break; }
+        case 3: { int16_t v;   if (!rd_bytes(r, &v, 2)) { return 0; }
+                  m->u = (uint64_t)(int64_t)v; break; }
+        case 4: { uint32_t v;  if (!rd_u32(r, &v)) { return 0; } m->u = v; break; }
+        case 5: { int32_t v;   if (!rd_bytes(r, &v, 4)) { return 0; }
+                  m->u = (uint64_t)(int64_t)v; break; }
+        case 6: { float v;     if (!rd_f32(r, &v)) { return 0; } m->f = v; break; }
+        case 7: { uint8_t v;   if (!rd_u8v(r, &v)) { return 0; } m->u = v != 0; break; }
+        case 8: { const char *s; uint64_t n;
+                  if (!rd_str(r, &s, &n)) { return 0; }
+                  m->s = s; m->slen = (int64_t)n; break; }
+        case 10: { uint64_t v; if (!rd_u64(r, &v)) { return 0; } m->u = v; break; }
+        case 11: { uint64_t v; if (!rd_u64(r, &v)) { return 0; } m->u = v; break; }
+        case 12: { double v;   if (!rd_f64(r, &v)) { return 0; } m->f = v; break; }
+        default: return 0;
+    }
+    return 1;
 }
 
 static int blob_add(char **blob, uint64_t *used, uint64_t *cap,
@@ -1037,6 +1102,111 @@ int64_t aig_gguf_config(void *out) {
 }
 
 int64_t aig_gguf_vocab_size(void) { return g_open ? g_cfg.n_vocab : -1; }
+
+/* ---- generic metadata and tensor tables --------------------------------- *
+ * Goose reads the spec and binds tensors through these; C no longer needs to
+ * know a family's key or role names. */
+
+int64_t aig_gguf_meta_count(void) { return g_open ? g_n_meta : 0; }
+
+int64_t aig_gguf_meta_key(int64_t i, sl_u8 out) {
+    if (!g_open || i < 0 || i >= g_n_meta) { return -1; }
+    int64_t n = (int64_t)strlen(g_meta[i].key);
+    int64_t copy = n < out.len ? n : out.len;
+    if (copy > 0) { memcpy(out.data, g_meta[i].key, (size_t)copy); }
+    return n;
+}
+
+int64_t aig_gguf_meta_type(int64_t i) {
+    if (!g_open || i < 0 || i >= g_n_meta) { return -1; }
+    return g_meta[i].type;
+}
+
+int64_t aig_gguf_meta_u64(int64_t i) {
+    if (!g_open || i < 0 || i >= g_n_meta) { return -1; }
+    return (int64_t)g_meta[i].u;
+}
+
+double aig_gguf_meta_f64(int64_t i) {
+    if (!g_open || i < 0 || i >= g_n_meta) { return 0.0; }
+    const Meta *m = &g_meta[i];
+    if (m->type == 6 || m->type == 12) { return m->f; }
+    switch (m->type) {
+        case 0: case 1: case 2: case 3: case 4: case 5:
+        case 7: case 10: case 11:
+            return (double)(int64_t)m->u;
+        default:
+            return 0.0;
+    }
+}
+
+int64_t aig_gguf_meta_str(int64_t i, sl_u8 out) {
+    if (!g_open || i < 0 || i >= g_n_meta) { return -1; }
+    const Meta *m = &g_meta[i];
+    if (m->type != 8) { return -1; }
+    int64_t copy = m->slen < out.len ? m->slen : out.len;
+    if (copy > 0) { memcpy(out.data, m->s, (size_t)copy); }
+    return m->slen;
+}
+
+int64_t aig_gguf_meta_array_type(int64_t i) {
+    if (!g_open || i < 0 || i >= g_n_meta) { return -1; }
+    return g_meta[i].type == 9 ? (int64_t)g_meta[i].arr_type : -1;
+}
+
+int64_t aig_gguf_meta_array_len(int64_t i) {
+    if (!g_open || i < 0 || i >= g_n_meta) { return -1; }
+    return g_meta[i].type == 9 ? g_meta[i].arr_len : -1;
+}
+
+int64_t aig_gguf_meta_find(sl_u8 key) {
+    if (!g_open) { return -1; }
+    for (int64_t i = 0; i < g_n_meta; i++) {
+        int64_t n = (int64_t)strlen(g_meta[i].key);
+        if (n == key.len &&
+                (n == 0 || memcmp(g_meta[i].key, key.data, (size_t)n) == 0)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+int64_t aig_gguf_tensor_count(void) { return g_open ? g_nt : 0; }
+
+int64_t aig_gguf_tensor_name(int64_t i, sl_u8 out) {
+    if (!g_open || i < 0 || i >= g_nt) { return -1; }
+    int64_t n = (int64_t)strlen(g_ts[i].name);
+    int64_t copy = n < out.len ? n : out.len;
+    if (copy > 0) { memcpy(out.data, g_ts[i].name, (size_t)copy); }
+    return n;
+}
+
+int64_t aig_gguf_tensor_nd(int64_t i) {
+    if (!g_open || i < 0 || i >= g_nt) { return -1; }
+    return (int64_t)g_ts[i].nd;
+}
+
+int64_t aig_gguf_tensor_dim(int64_t i, int64_t d) {
+    if (!g_open || i < 0 || i >= g_nt || d < 0 || d >= g_ts[i].nd) { return -1; }
+    return (int64_t)g_ts[i].dims[d];
+}
+
+int64_t aig_gguf_tensor_type(int64_t i) {
+    if (!g_open || i < 0 || i >= g_nt) { return -1; }
+    return (int64_t)g_ts[i].type;
+}
+
+int64_t aig_gguf_tensor_find(sl_u8 name) {
+    if (!g_open) { return -1; }
+    for (int64_t i = 0; i < g_nt; i++) {
+        int64_t n = (int64_t)strlen(g_ts[i].name);
+        if (n == name.len &&
+                (n == 0 || memcmp(g_ts[i].name, name.data, (size_t)n) == 0)) {
+            return i;
+        }
+    }
+    return -1;
+}
 
 /* ---- linear algebra over quantised weights ------------------------------ */
 
@@ -2023,6 +2193,8 @@ static void free_state(void) {
     if (g_fd >= 0) { close(g_fd); }
     g_fd = -1;
     free(g_ts);          g_ts = NULL;
+    free(g_meta);        g_meta = NULL;
+    g_n_meta = g_meta_cap = 0;
     free(g_qx);          g_qx = NULL;
     free(g_qdx);         g_qdx = NULL;
     free(g_qsum);        g_qsum = NULL;
@@ -2155,50 +2327,67 @@ int64_t aig_gguf_open(sl_u8 path) {
         if (!rd_str(&r, &k, &klen) || !rd_u32(&r, &t)) {
             free_state(); return err("gguf: bad metadata");
         }
-        if (key_is(k, klen, "general.architecture")) {
-            const char *s; uint64_t sl;
-            if (t != 8 || !rd_str(&r, &s, &sl)) {
-                free_state(); return err("gguf: bad architecture");
+        Meta *m = meta_push(k, klen);
+        if (!m) { free_state(); return err("gguf: out of memory for metadata"); }
+        m->type = t;
+
+        if (t == 9) {
+            uint32_t et; uint64_t n;
+            if (!rd_u32(&r, &et) || !rd_u64(&r, &n) || n > (1u << 28)) { goto bad; }
+            m->arr_type = et;
+            m->arr_len = (int64_t)n;
+            if (key_is(k, klen, "tokenizer.ggml.tokens")) {
+                r.pos -= 12;
+                if (!read_meta_tokens(&r, (int32_t)t)) { goto bad; }
+            } else if (key_is(k, klen, "tokenizer.ggml.merges")) {
+                r.pos -= 12;
+                if (!read_meta_merges(&r)) { goto bad; }
+            } else if (key_is(k, klen, "tokenizer.ggml.token_type")) {
+                r.pos -= 12;
+                if (!read_meta_token_type(&r)) { goto bad; }
+            } else {
+                for (uint64_t j = 0; j < n; j++) {
+                    if (!skip_val(&r, et)) { goto bad; }
+                }
             }
-            if (sl == 5 && memcmp(s, "qwen2", 5) == 0) { arch_ok = 1; }
-            else { free_state(); return err("gguf: only the qwen2 architecture is supported"); }
-        } else if (key_is(k, klen, "qwen2.block_count")) {
-            uint32_t v; if (t != 4 || !rd_u32(&r, &v)) { goto bad; } g_cfg.n_layer = v;
-        } else if (key_is(k, klen, "qwen2.context_length")) {
-            uint32_t v; if (t != 4 || !rd_u32(&r, &v)) { goto bad; } g_cfg.n_ctx = v;
-        } else if (key_is(k, klen, "qwen2.embedding_length")) {
-            uint32_t v; if (t != 4 || !rd_u32(&r, &v)) { goto bad; } g_cfg.n_embd = v;
-        } else if (key_is(k, klen, "qwen2.feed_forward_length")) {
-            uint32_t v; if (t != 4 || !rd_u32(&r, &v)) { goto bad; } g_cfg.n_ff = v;
-        } else if (key_is(k, klen, "qwen2.attention.head_count")) {
-            uint32_t v; if (t != 4 || !rd_u32(&r, &v)) { goto bad; } g_cfg.n_head = v;
-        } else if (key_is(k, klen, "qwen2.attention.head_count_kv")) {
-            uint32_t v; if (t != 4 || !rd_u32(&r, &v)) { goto bad; } g_cfg.n_head_kv = v;
-        } else if (key_is(k, klen, "qwen2.rope.freq_base")) {
-            if (t != 6 || !rd_f32(&r, &g_cfg.rope_base)) { goto bad; }
-        } else if (key_is(k, klen, "qwen2.attention.layer_norm_rms_epsilon")) {
-            if (t != 6 || !rd_f32(&r, &g_cfg.eps)) { goto bad; }
-        } else if (key_is(k, klen, "general.alignment")) {
-            if (t != 4 || !rd_u32(&r, &alignment)) { goto bad; }
-        } else if (key_is(k, klen, "tokenizer.ggml.tokens")) {
-            if (!read_meta_tokens(&r, (int32_t)t)) { goto bad; }
-        } else if (key_is(k, klen, "tokenizer.ggml.merges")) {
-            if (!read_meta_merges(&r)) { goto bad; }
-        } else if (key_is(k, klen, "tokenizer.ggml.token_type")) {
-            if (!read_meta_token_type(&r)) { goto bad; }
-        } else if (key_is(k, klen, "tokenizer.ggml.eos_token_id")) {
-            uint32_t v; if (t != 4 || !rd_u32(&r, &v)) { goto bad; } g_cfg.eos = v;
-        } else if (key_is(k, klen, "tokenizer.ggml.bos_token_id")) {
-            uint32_t v; if (t != 4 || !rd_u32(&r, &v)) { goto bad; } g_cfg.bos = v;
-        } else if (key_is(k, klen, "tokenizer.ggml.add_bos_token")) {
-            uint8_t v; if (t != 7 || !rd_u8v(&r, &v)) { goto bad; } g_cfg.add_bos = v;
-        } else if (!skip_val(&r, t)) {
-            goto bad;
+        } else {
+            if (!meta_scalar(&r, m)) { goto bad; }
+            if (key_is(k, klen, "general.architecture")) {
+                if (m->type != 8) { goto bad; }
+                if (m->slen == 5 && memcmp(m->s, "qwen2", 5) == 0) { arch_ok = 1; }
+                else { free_state(); return err("gguf: only the qwen2 architecture is supported"); }
+            } else if (key_is(k, klen, "qwen2.block_count")) {
+                if (m->type != 4) { goto bad; } g_cfg.n_layer = (int64_t)m->u;
+            } else if (key_is(k, klen, "qwen2.context_length")) {
+                if (m->type != 4) { goto bad; } g_cfg.n_ctx = (int64_t)m->u;
+            } else if (key_is(k, klen, "qwen2.embedding_length")) {
+                if (m->type != 4) { goto bad; } g_cfg.n_embd = (int64_t)m->u;
+            } else if (key_is(k, klen, "qwen2.feed_forward_length")) {
+                if (m->type != 4) { goto bad; } g_cfg.n_ff = (int64_t)m->u;
+            } else if (key_is(k, klen, "qwen2.attention.head_count")) {
+                if (m->type != 4) { goto bad; } g_cfg.n_head = (int64_t)m->u;
+            } else if (key_is(k, klen, "qwen2.attention.head_count_kv")) {
+                if (m->type != 4) { goto bad; } g_cfg.n_head_kv = (int64_t)m->u;
+            } else if (key_is(k, klen, "qwen2.rope.freq_base")) {
+                if (m->type != 6) { goto bad; } g_cfg.rope_base = (float)m->f;
+            } else if (key_is(k, klen, "qwen2.attention.layer_norm_rms_epsilon")) {
+                if (m->type != 6) { goto bad; } g_cfg.eps = (float)m->f;
+            } else if (key_is(k, klen, "general.alignment")) {
+                if (m->type != 4) { goto bad; } alignment = (uint32_t)m->u;
+            } else if (key_is(k, klen, "tokenizer.ggml.eos_token_id")) {
+                if (m->type != 4) { goto bad; } g_cfg.eos = (int64_t)m->u;
+            } else if (key_is(k, klen, "tokenizer.ggml.bos_token_id")) {
+                if (m->type != 4) { goto bad; } g_cfg.bos = (int64_t)m->u;
+            } else if (key_is(k, klen, "tokenizer.ggml.add_bos_token")) {
+                if (m->type != 7) { goto bad; } g_cfg.add_bos = (int64_t)m->u;
+            }
         }
         continue;
 bad:
+        snprintf(g_err, sizeof(g_err),
+            "gguf: bad metadata value for %.*s (type %u)", (int)klen, k, t);
         free_state();
-        return err("gguf: bad metadata value");
+        return -1;
     }
 
     if (!arch_ok) { free_state(); return err("gguf: the file names no architecture"); }
