@@ -238,8 +238,11 @@ goose run tests/linear_cmp.goose -- MODEL.gguf   # 控制变量对比
 
 ## 当前状态
 
-- 分支：`main`，ahead of `origin/main` by **8 commits**（P4 代码/文档、P5 代码/文档、卷恢复复测、覆盖分析、纯 Goose 依据、架构计划与估算），尚未 push。
+- 分支：`main`，ahead of `origin/main` by **15 commits**（P4、P5、Qwen3 dense、TQ1_0/TQ2_0 及其文档）。
 - 工作区干净。
+- 最新提交 `f8a73e7`：TQ1_0/TQ2_0（三元素化块）的 dequant + row dot，接入两条 dispatch 和三张类型表。
+  验证是张量级的（dequant 与 ggml 参考逐字节一致、row dot 与 f32 dot 差 1e-7）；
+  端到端 logits 暂不可门禁，原因见下文“TQ 端到端验证为何暂缓”。
 - 新增 [docs/gguf-coverage.md](docs/gguf-coverage.md)：新架构/新量化的分级估算，以及 C seam 的逐段清单。
 - 新增 [docs/architecture-plan.md](docs/architecture-plan.md)：骨架/架构分离方案，以及 Qwen3/Gemma/DeepSeek/GLM/MiniMax/BitNet/Metal 的步骤与工作量。
 - 模型：`/Volumes/aiModel/LLModels/aigoose-models/qwen2.5-0.5b-instruct-q4_k_m.gguf` (469MB, Q4_K_M)。
@@ -250,21 +253,36 @@ goose run tests/linear_cmp.goose -- MODEL.gguf   # 控制变量对比
 - 各格式测试文件在 `/tmp/aigoose-quants/`（Q4_0/Q4_1/Q5_K_M/Q2_K/Q3_K_M/Q5_1，约 2.6GB），
   都是原 Q4_K_M 用 `llama-quantize --allow-requantize` 转出来的。
 
-## 后续任务（按影响/成本比排序）
+## 后续任务（正在进行）
 
-### P6 Metal — 吞吐优先时的下一步
-格式覆盖（P5）已完成。下一步是 GPU 上做 matvec 和 attention。llama.cpp Metal
-模式 decode 到 ~180 tok/s。
-- 需要在 `gguf.c` 旁边新增 `gguf-metal.mm`（或拆成 Metal shader 文件）
-- 复用现有 tensor 布局和 GEMM 批量接口
-- f16 KV cache 已经是 Metal 友好的布局（head-major, half）
-- 影响：decode 3× 提速，prefill 也大幅提升
+### 1. BitNet —— 当前主线
 
-如果优先目标是模型广度而不是吞吐，按 [docs/architecture-plan.md](docs/architecture-plan.md)
-的顺序先做阶段 0（骨架分离）；Metal 与架构扩展互不依赖，可以并行。
+三个子步骤：
 
-### P7 serving
-流式输出、HTTP API、continuous batching。在 Metal 之后更合理。
+1. **模型下载**：`microsoft/bitnet-b1.58-2B-4T-gguf`（只有 I2_S 格式）下到
+   `/Volumes/aiModel/LLModels/aigoose-models/`。I2_S 本引擎还不读，所以先用
+   `llama-quantize --allow-requantize … TQ1_0` 转成 TQ1_0——三元权重是原生的，
+   转换只重排块、不改数值。转换产物也叫作端到端门禁文件。
+2. **BitNet forward**：Llama-like，但多两条 sub-norm：
+   `attn_sub_norm`（attn 投影之后、RoPE/attention 之前）和
+   `ffn_sub_norm`（gate·up 之后、down 之前）。需要：
+   - `model.goose` 里按 arch 记录这两个张量句柄（arch 是 `bitnet`，不是 `qwen2`）
+   - `forward.goose` 在对应位置插两个 RMSNorm
+   - `gguf.goose` 的 arch 绑定表加 bitnet 的 tensor 名映射
+3. **验收**：同一 prompt 与 llama.cpp 比 logits，cosine ≥ 0.999、top-1 相同。
+   这次模型是真三元，logits 不再混沌，指标有效。
+
+### 2. Metal —— BitNet 之后
+
+- 在 `gguf.c` 旁新增 `.metal` shader + 一个小 Objective-C 桥，放
+  `gguf/src/gguf-metal.mm`，由 `gguf.build` 一起编译
+- 先做量化 GEMV（Q4_K/Q6_K/Q8_0 + TQ），再做 attention；f16 KV 已是 GPU 友好布局
+- `aig_gguf_linear(_batch)` 按“是否有 Metal 上下文”分派，CPU 路径保持为参考实现
+- 目标：decode 从 ~76 tok/s 到 150+ tok/s（llama.cpp Metal 约 180）
+
+### 3. P7 serving
+
+流式输出、HTTP API、continuous batching。在 Metal 之后。
 
 ### 扩展范围与 C seam
 新增的 [docs/gguf-coverage.md](docs/gguf-coverage.md) 记录了支持新 GGUF 的分级估算
