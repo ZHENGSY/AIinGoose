@@ -51,6 +51,9 @@ int   aig_metal_gpu_kv_reset(int64_t kv);
 int   aig_metal_gpu_linear(const void *w, uint32_t type, int64_t row_bytes,
                            int64_t cols, int64_t rows, const float *bias,
                            int64_t src, int64_t dst);
+int   aig_metal_gpu_linear_acc(const void *w, uint32_t type,
+                               int64_t row_bytes, int64_t cols, int64_t rows,
+                               int64_t src, int64_t dst, int64_t res);
 int   aig_metal_gpu_norm(const float *w, int64_t src, int64_t dst, int64_t n,
                          float eps);
 int   aig_metal_gpu_rope(int64_t x, int64_t heads, int64_t hd, int64_t cosh,

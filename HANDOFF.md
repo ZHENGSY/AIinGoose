@@ -1,6 +1,6 @@
 # AIinGoose — Handoff
 
-Last update: 2026-12-02
+Last update: 2026-12-03
 
 ## 项目目标
 
@@ -238,8 +238,10 @@ goose run tests/linear_cmp.goose -- MODEL.gguf   # 控制变量对比
 
 ## 当前状态
 
-- 分支：`main`，ahead of `origin/main` by **15 commits**（P4、P5、Qwen3 dense、TQ1_0/TQ2_0 及其文档）。
-- 工作区干净。
+- 分支：`main`。本轮完成 **Metal GPU 常驻通路**（整 token 单 command buffer、
+  量化 GEMV 重写、attention/norm/rope 上 GPU、bias/残差融合），短上下文 decode
+  **153 tok/s**（CPU 71.6）。详见上文「Metal」小节。
+- 工作区在提交前包含 `gguf/src/gguf-metal.mm` 等改动。
 - 最新提交 `f8a73e7`：TQ1_0/TQ2_0（三元素化块）的 dequant + row dot，接入两条 dispatch 和三张类型表。
   验证是张量级的（dequant 与 ggml 参考逐字节一致、row dot 与 f32 dot 差 1e-7）；
   端到端 logits 暂不可门禁，原因见下文“TQ 端到端验证为何暂缓”。
@@ -273,28 +275,60 @@ goose run tests/linear_cmp.goose -- MODEL.gguf   # 控制变量对比
 
 注意：`/Volumes/aiModel` 是可移除卷，调试中途曾被卸载；模型需重新挂载。
 
-### 2. Metal —— 已起步（可选路径）
+### 2. Metal —— 已实现（可选路径，`AIG_METAL=1`）
 
-约束（已确认）：`gguf.build` 只编译 `.c`；本机 `xcrun --find metal` **没有**
-离线编译器，但运行时 `newLibraryWithSource:`（MTLDevice）可在进程内编译 MSL。
+约束：`gguf.build` 只编 `.c`；本机 `xcrun --find metal` 没有离线编译器，所以 MSL
+在进程内用 `newLibraryWithSource:` 编译。
 
-已实现：
+**架构：整 token 一次 command buffer、GPU 常驻（`gguf/src/gguf-metal.mm`）**
 
-- gguf 包改为 `cmake_target` 的 CMake 包（`gguf/CMakeLists.txt`），`src/gguf.c`
-  与 `src/gguf-metal.mm` 一起编，链接 `-framework Metal -framework Foundation`。
-- `src/gguf-metal.{h,mm}`：运行时编译内嵌 MSL，`gemv_q8_0` / `gemv_f32` 两个
-  kernel；权重按指针缓存 MTLBuffer，激活/输出复用一个 shared buffer。
-- `aig_gguf_linear` 在 CPU 量化前尝试 GPU（Q8_0/F32），失败或类型不支持则回落。
-- **数值**：Metal 跑 Q8_0 重编码，对比 llama.cpp cosine **0.999998**、top-1 相同。
-- **默认关闭**：`AIG_METAL=1` 才启用（`AIG_NO_METAL` 优先）。原因：每次投影
-  一个 command buffer 且 `waitUntilCompleted`，总耗时 8.86s 反而慢于 CPU 6.68s。
+- `gguf` 包改为 CMake 包（`gguf/CMakeLists.txt`），`src/gguf.c` + `src/gguf-metal.mm`，
+  链接 `-framework Metal -framework Foundation`，`-O3 -ffast-math -fblocks`。
+- 量化 GEMV 内核：`gemv_q8_0/q4_0/q5_0/q4_k/q6_k/f32/f16`。**每个 lane 拥有一个
+  32 值块**（不是每个 lane 一个值）：每 lane 只读自己那 22/34/144/210 字节（连续、
+  无冗余 header 读取），32 个 lane 的部分和用 `simd_sum` 归约。这是本机吞吐的
+  关键（相对“每 lane 一个值”约 2×）。
+- 一个 threadgroup = 4 个 simdgroup = 4 行（`ROWS_PER_TG=4`，`TG_THREADS=128`）。
+- 非 GEMV 内核：`rmsnorm`（128 线程、多 simdgroup 归约）、`rope`、`add_vec`、
+  `silu_mul`、`kv_write`、`attn_dots`（**每 (head,position) 一个线程**，不再是 14 个
+  threadgroup）、`attn_softmax`、`attn_accum`（**位置再按 rsplit 切分**，共享内存
+  归约，14 head 也能填满 GPU）。
+- 激活与 f16 KV 常驻一个 shared workspace；整个 token 编码进**一个** command buffer，
+  `aig_metal_gpu_end()` 一次 commit+wait。GPU 端计算，只有最后 logits 拷回。
+- **bias 与残差融合**：query/key/value 的 bias 直接写进 GEMV 的 `out[r]`；
+  `wo`/`w2` 用 `aig_gguf_gpu_linear_acc` 做 `x += W·act`，省掉每层 2 次 add。
+- 权重按指针缓存在 MTLBuffer（`g_wcache[2048]`，容量必须 ≥ 模型 weight/bias/norm
+  条目数，否则每 token 重新上传——实测 prefill 1335ms→307ms）。
 
-下一步（要提速到 150+）：
+**性能（M3 Pro / 469 MB Qwen2.5-0.5B Q4_K_M，`tests/gguf_bench.goose`）**
 
-- 每 token 一次 command buffer，批量编码所有投影，最后统一等待（去掉逐层同步）。
-- 权重常驻 GPU（现在按指针缓存，已避免重复上传）；把 f16 embedding 也搬到 GPU。
-- 补 Q4_K/Q6_K/I2_S 的 MSL kernel（主力模型是 q4_k_m），再做 attention。
-- 用一个只测 decode 的基准（不是 dump 程序）来量 tok/s。
+| prompt | GPU decode | CPU decode | GPU prefill | CPU prefill |
+|---|---|---|---|---|
+| 128  | **153.0 tok/s** | 71.6 | 152 tok/s | 76 |
+| 512  | **131.9 tok/s** | 58.1 | 154 tok/s | 69 |
+| 1024 | **116.4 tok/s** | 50.6 | 142 tok/s | 62 |
+
+- 短上下文达到 150+ 目标；三档都约为 CPU 的 2.0–2.3×。
+- GPU 时间约 6.4 ms/token（`AIG_METAL_STATS=1` 打印 gpu/wall）。
+- 残余开销：GEMV-only 约 6.2 ms/token（≈160 tok/s 上限），小的逐元素 kernel 约 0.9 ms；
+  再往上需要更激进的融合或多行/矩阵内核。
+
+**正确性**：真实 BitNet 模型 `bn-x86.gguf`（Q8_0 重编码）上 CPU↔GPU
+**cosine 0.999996、top-1 相同**。每个 GEMV 内核另有 `.tmp/gputest.mm` 的 C 参考
+逐行校验；`rmsnorm/rope/silu/attention` 在 `.tmp/gputest2.mm` 校验。
+
+环境变量：
+- `AIG_METAL=1` 开启 GPU 路径（默认 CPU）；`AIG_NO_METAL` 优先。
+- `AIG_METAL_STATS=1` 每 16 个 token 打印 `gpu x ms, wall y ms per token`。
+- `AIG_METAL_TYPES=8,14` 只让指定类型走 GPU（诊断用）。
+- `AIG_GPU_DEBUG=1` 逐层打印 h/q/k/v/attn 与每层残差和（含 `gpu_end/begin` 同步）。
+
+已知限制：`qk_norm`（Qwen3）暂不上 GPU；GPU 内核覆盖 Q4_0/Q5_0/Q8_0/Q4_K/Q6_K/F32/F16；
+TQ/I2_S 等类型走 CPU。
+
+下一步（可选）：合并 rope q+k、把 softmax 融进 accum、向量化激活读取；attention 的
+长上下文仍有 O(pos) 成本。
+
 
 ### 3. P7 serving
 

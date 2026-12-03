@@ -46,6 +46,7 @@ extern fn aig_gguf_gpu_kv_new(n_layer: i64, ctx: i64, kv_dim: i64, n_kv: i64) ->
 extern fn aig_gguf_gpu_kv_reset(kv: i64) -> i64;
 extern fn aig_gguf_gpu_norm(src: i64, w: i64, dst: i64, n: i64, eps: f64) -> i64;
 extern fn aig_gguf_gpu_linear(w: i64, b: i64, src: i64, dst: i64) -> i64;
+extern fn aig_gguf_gpu_linear_acc(w: i64, src: i64, dst: i64, res: i64) -> i64;
 extern fn aig_gguf_gpu_linear2(w0: i64, b0: i64, w1: i64, b1: i64, src: i64, d0: i64, d1: i64) -> i64;
 extern fn aig_gguf_gpu_linear3(w0: i64, b0: i64, w1: i64, b1: i64, w2: i64, b2: i64, src: i64, d0: i64, d1: i64, d2: i64) -> i64;
 extern fn aig_gguf_gpu_rope(x: i64, heads: i64, hd: i64, cosh: i64, sinh: i64, scale: f64) -> i64;

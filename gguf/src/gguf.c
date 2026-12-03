@@ -2146,6 +2146,20 @@ int64_t aig_gguf_gpu_linear(int64_t h, int64_t bh, int64_t src, int64_t dst) {
     return 0;
 }
 
+/* dst += W*src, with the residual add folded into the GEMV. */
+int64_t aig_gguf_gpu_linear_acc(int64_t h, int64_t src, int64_t dst,
+        int64_t res) {
+    const Tensor *t; int64_t cols, rows, rb; const float *bias;
+    if (gpu_linear_one(h, -1, src, dst, &t, &cols, &rows, &bias, &rb) != 0) {
+        return -1;
+    }
+    if (!aig_metal_gpu_linear_acc(t->data, t->type, rb, cols, rows, src, dst,
+                                  res)) {
+        return err("gpu_linear_acc: encoding failed");
+    }
+    return 0;
+}
+
 int64_t aig_gguf_gpu_linear2(int64_t h0, int64_t b0, int64_t h1, int64_t b1,
         int64_t src, int64_t d0, int64_t d1) {
     int64_t hs[2] = { h0, h1 }, bs[2] = { b0, b1 };
@@ -2247,6 +2261,9 @@ int64_t aig_gguf_gpu_norm(int64_t s, int64_t w, int64_t d, int64_t n,
         double e) { (void)s; (void)w; (void)d; (void)n; (void)e; return -1; }
 int64_t aig_gguf_gpu_linear(int64_t h, int64_t b, int64_t s, int64_t d) {
     (void)h; (void)b; (void)s; (void)d; return -1;
+}
+int64_t aig_gguf_gpu_linear_acc(int64_t h, int64_t s, int64_t d, int64_t r) {
+    (void)h; (void)s; (void)d; (void)r; return -1;
 }
 int64_t aig_gguf_gpu_linear2(int64_t a, int64_t b, int64_t c, int64_t d,
         int64_t e, int64_t f, int64_t g) {

@@ -264,8 +264,7 @@ fn forward_gpu_into(m: QwenModel&, token: i64, logits: f32[:]) {
             aig_gguf_gpu_norm(g.attn, lt.attn_sub, g.attn, qd, cfg.eps);
         }
 
-        aig_gguf_gpu_linear(lt.wo, -1, g.attn, g.h);
-        aig_gguf_gpu_add(g.x, g.h, ne);
+        aig_gguf_gpu_linear_acc(lt.wo, g.attn, g.x, g.x);
 
         aig_gguf_gpu_norm(g.x, lt.ff_norm, g.h, ne, cfg.eps);
         aig_gguf_gpu_linear2(lt.w1, -1, lt.w3, -1, g.h, g.g1, g.g3);
@@ -275,8 +274,7 @@ fn forward_gpu_into(m: QwenModel&, token: i64, logits: f32[:]) {
             aig_gguf_gpu_norm(g.g1, lt.ffn_sub, g.g1, nf, cfg.eps);
         }
 
-        aig_gguf_gpu_linear(lt.w2, -1, g.g1, g.h);
-        aig_gguf_gpu_add(g.x, g.h, ne);
+        aig_gguf_gpu_linear_acc(lt.w2, g.g1, g.x, g.x);
 
         if dbg != 0 {
             aig_gguf_gpu_end();

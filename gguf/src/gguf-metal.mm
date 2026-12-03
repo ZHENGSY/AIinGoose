@@ -34,7 +34,9 @@
 #define GGUF_Q6_K_ 14u
 
 #define LANES 32
+/* 4 simdgroups per threadgroup, one row each. */
 #define ROWS_PER_TG 4
+#define TG_THREADS 128
 
 static const char *kMSL =
 "#include <metal_stdlib>\n"
@@ -52,6 +54,10 @@ static const char *kMSL =
 "                      constant int &cols [[buffer(3)]],\n"
 "                      constant int &row_bytes [[buffer(4)]],\n"
 "                      constant int &rows [[buffer(5)]],\n"
+"                      device const float *bias [[buffer(6)]],\n"
+"                      constant int &has_bias [[buffer(7)]],\n"
+"                      device const float *res [[buffer(8)]],\n"
+"                      constant int &has_res [[buffer(9)]],\n"
 "                      uint tg [[threadgroup_position_in_grid]],\n"
 "                      uint ti [[thread_index_in_threadgroup]]) {\n"
 "    int r = int(tg) * RPT + int(ti) / LANES;\n"
@@ -60,14 +66,22 @@ static const char *kMSL =
 "    device const uchar *row = w + (ulong)r * (ulong)row_bytes;\n"
 "    int nb = cols / 32;\n"
 "    float acc = 0.0f;\n"
-"    for (int b = 0; b < nb; b++) {\n"
+"    for (int b = lane; b < nb; b += LANES) {\n"
 "        device const uchar *blk = row + b * 34;\n"
 "        float d = h2f(ushort(blk[0]) | (ushort(blk[1]) << 8));\n"
 "        device const char *q = (device const char *)(blk + 2);\n"
-"        acc += d * float(q[lane]) * x[b * 32 + lane];\n"
+"        device const float *xb = x + b * 32;\n"
+"        float a = 0.0f;\n"
+"        for (int i = 0; i < 32; i++) { a += float(q[i]) * xb[i]; }\n"
+"        acc += d * a;\n"
 "    }\n"
 "    float s = simd_sum(acc);\n"
-"    if (lane == 0) { out[r] = s; }\n"
+"    if (lane == 0) {\n"
+"        float v = s;\n"
+"        if (has_bias) { v += bias[r]; }\n"
+"        if (has_res) { v += res[r]; }\n"
+"        out[r] = v;\n"
+"    }\n"
 "}\n"
 "\n"
 "kernel void gemv_q4_0(device const uchar *w [[buffer(0)]],\n"
@@ -76,6 +90,10 @@ static const char *kMSL =
 "                      constant int &cols [[buffer(3)]],\n"
 "                      constant int &row_bytes [[buffer(4)]],\n"
 "                      constant int &rows [[buffer(5)]],\n"
+"                      device const float *bias [[buffer(6)]],\n"
+"                      constant int &has_bias [[buffer(7)]],\n"
+"                      device const float *res [[buffer(8)]],\n"
+"                      constant int &has_res [[buffer(9)]],\n"
 "                      uint tg [[threadgroup_position_in_grid]],\n"
 "                      uint ti [[thread_index_in_threadgroup]]) {\n"
 "    int r = int(tg) * RPT + int(ti) / LANES;\n"
@@ -84,15 +102,26 @@ static const char *kMSL =
 "    device const uchar *row = w + (ulong)r * (ulong)row_bytes;\n"
 "    int nb = cols / 32;\n"
 "    float acc = 0.0f;\n"
-"    for (int b = 0; b < nb; b++) {\n"
+"    for (int b = lane; b < nb; b += LANES) {\n"
 "        device const uchar *blk = row + b * 18;\n"
 "        float d = h2f(ushort(blk[0]) | (ushort(blk[1]) << 8));\n"
-"        uchar byte = blk[2 + (lane & 15)];\n"
-"        int q = (lane < 16) ? (byte & 0x0F) : (byte >> 4);\n"
-"        acc += d * float(q - 8) * x[b * 32 + lane];\n"
+"        device const uchar *qs = blk + 2;\n"
+"        device const float *xb = x + b * 32;\n"
+"        float a = 0.0f;\n"
+"        for (int i = 0; i < 16; i++) {\n"
+"            uchar byte = qs[i];\n"
+"            a += float((byte & 0x0F) - 8) * xb[i] +\n"
+"                 float((byte >> 4) - 8) * xb[i + 16];\n"
+"        }\n"
+"        acc += d * a;\n"
 "    }\n"
 "    float s = simd_sum(acc);\n"
-"    if (lane == 0) { out[r] = s; }\n"
+"    if (lane == 0) {\n"
+"        float v = s;\n"
+"        if (has_bias) { v += bias[r]; }\n"
+"        if (has_res) { v += res[r]; }\n"
+"        out[r] = v;\n"
+"    }\n"
 "}\n"
 "\n"
 "// 5-bit values: 4 low bits in qs, the fifth in the 4 qh bytes, biased by 16.\n"
@@ -102,6 +131,10 @@ static const char *kMSL =
 "                      constant int &cols [[buffer(3)]],\n"
 "                      constant int &row_bytes [[buffer(4)]],\n"
 "                      constant int &rows [[buffer(5)]],\n"
+"                      device const float *bias [[buffer(6)]],\n"
+"                      constant int &has_bias [[buffer(7)]],\n"
+"                      device const float *res [[buffer(8)]],\n"
+"                      constant int &has_res [[buffer(9)]],\n"
 "                      uint tg [[threadgroup_position_in_grid]],\n"
 "                      uint ti [[thread_index_in_threadgroup]]) {\n"
 "    int r = int(tg) * RPT + int(ti) / LANES;\n"
@@ -109,22 +142,33 @@ static const char *kMSL =
 "    if (r >= rows) { return; }\n"
 "    device const uchar *row = w + (ulong)r * (ulong)row_bytes;\n"
 "    int nb = cols / 32;\n"
-"    int j = lane & 15;\n"
-"    int upper = lane >> 4;          // lane 16..31 take the high nibble\n"
+"    // One lane per 32-value block, not one value per lane: each lane reads\n"
+"    // its block once (contiguous bytes, no redundant header loads), and the\n"
+"    // 32 lane partials collapse with simd_sum.\n"
 "    float acc = 0.0f;\n"
-"    for (int b = 0; b < nb; b++) {\n"
+"    for (int b = lane; b < nb; b += LANES) {\n"
 "        device const uchar *blk = row + b * 22;\n"
 "        float d = h2f(ushort(blk[0]) | (ushort(blk[1]) << 8));\n"
-"        device const uchar *qs = blk + 6;\n"
 "        uint qh = uint(blk[2]) | (uint(blk[3]) << 8) |\n"
 "                  (uint(blk[4]) << 16) | (uint(blk[5]) << 24);\n"
-"        int q = upper ? (qs[j] >> 4) : (qs[j] & 0x0F);\n"
-"        int hi = int((qh >> (j + (upper ? 16 : 0))) & 1) << 4;\n"
-"        int v = (q | hi) - 16;\n"
-"        acc += d * float(v) * x[b * 32 + lane];\n"
+"        device const uchar *qs = blk + 6;\n"
+"        device const float *xb = x + b * 32;\n"
+"        float a = 0.0f;\n"
+"        for (int v = 0; v < 16; v++) {\n"
+"            uchar byte = qs[v];\n"
+"            int lo = int(byte & 0x0F) | (int((qh >> v) & 1) << 4);\n"
+"            int hi = int(byte >> 4) | (int((qh >> (v + 16)) & 1) << 4);\n"
+"            a += float(lo - 16) * xb[v] + float(hi - 16) * xb[v + 16];\n"
+"        }\n"
+"        acc += d * a;\n"
 "    }\n"
 "    float s = simd_sum(acc);\n"
-"    if (lane == 0) { out[r] = s; }\n"
+"    if (lane == 0) {\n"
+"        float v = s;\n"
+"        if (has_bias) { v += bias[r]; }\n"
+"        if (has_res) { v += res[r]; }\n"
+"        out[r] = v;\n"
+"    }\n"
 "}\n"
 "\n"
 "// 8 sub-blocks of 32 values share 4 pairs of 6-bit scale/min in 12 bytes.\n"
@@ -145,6 +189,10 @@ static const char *kMSL =
 "                      constant int &cols [[buffer(3)]],\n"
 "                      constant int &row_bytes [[buffer(4)]],\n"
 "                      constant int &rows [[buffer(5)]],\n"
+"                      device const float *bias [[buffer(6)]],\n"
+"                      constant int &has_bias [[buffer(7)]],\n"
+"                      device const float *res [[buffer(8)]],\n"
+"                      constant int &has_res [[buffer(9)]],\n"
 "                      uint tg [[threadgroup_position_in_grid]],\n"
 "                      uint ti [[thread_index_in_threadgroup]]) {\n"
 "    int r = int(tg) * RPT + int(ti) / LANES;\n"
@@ -153,25 +201,36 @@ static const char *kMSL =
 "    device const uchar *row = w + (ulong)r * (ulong)row_bytes;\n"
 "    int nblk = cols / 256;\n"
 "    float acc = 0.0f;\n"
-"    for (int b = 0; b < nblk; b++) {\n"
+"    for (int b = lane; b < nblk; b += LANES) {\n"
 "        device const uchar *blk = row + b * 144;\n"
 "        float d = h2f(ushort(blk[0]) | (ushort(blk[1]) << 8));\n"
 "        float dmin = h2f(ushort(blk[2]) | (ushort(blk[3]) << 8));\n"
 "        device const uchar *sc = blk + 4;\n"
 "        device const uchar *qs = blk + 16;\n"
 "        device const float *xb = x + b * 256;\n"
+"        float a = 0.0f;\n"
 "        for (int p = 0; p < 4; p++) {\n"
 "            uint s0, m0, s1, m1;\n"
 "            scale_min_k4(2 * p, sc, s0, m0);\n"
 "            scale_min_k4(2 * p + 1, sc, s1, m1);\n"
-"            uchar byte = qs[p * 32 + lane];\n"
-"            float v0 = d * float(s0) * float(byte & 0x0F) - dmin * float(m0);\n"
-"            float v1 = d * float(s1) * float(byte >> 4) - dmin * float(m1);\n"
-"            acc += v0 * xb[p * 64 + lane] + v1 * xb[p * 64 + 32 + lane];\n"
+"            float ds0 = d * float(s0), ds1 = d * float(s1);\n"
+"            float dm0 = dmin * float(m0), dm1 = dmin * float(m1);\n"
+"            for (int i = 0; i < 32; i++) {\n"
+"                uchar byte = qs[p * 32 + i];\n"
+"                float v0 = ds0 * float(byte & 0x0F) - dm0;\n"
+"                float v1 = ds1 * float(byte >> 4) - dm1;\n"
+"                a += v0 * xb[p * 64 + i] + v1 * xb[p * 64 + 32 + i];\n"
+"            }\n"
 "        }\n"
+"        acc += a;\n"
 "    }\n"
 "    float s = simd_sum(acc);\n"
-"    if (lane == 0) { out[r] = s; }\n"
+"    if (lane == 0) {\n"
+"        float v = s;\n"
+"        if (has_bias) { v += bias[r]; }\n"
+"        if (has_res) { v += res[r]; }\n"
+"        out[r] = v;\n"
+"    }\n"
 "}\n"
 "\n"
 "// 256 values: ql[128], qh[64], int8 scales[16], f16 d at 208. Each 128-value\n"
@@ -182,6 +241,10 @@ static const char *kMSL =
 "                      constant int &cols [[buffer(3)]],\n"
 "                      constant int &row_bytes [[buffer(4)]],\n"
 "                      constant int &rows [[buffer(5)]],\n"
+"                      device const float *bias [[buffer(6)]],\n"
+"                      constant int &has_bias [[buffer(7)]],\n"
+"                      device const float *res [[buffer(8)]],\n"
+"                      constant int &has_res [[buffer(9)]],\n"
 "                      uint tg [[threadgroup_position_in_grid]],\n"
 "                      uint ti [[thread_index_in_threadgroup]]) {\n"
 "    int r = int(tg) * RPT + int(ti) / LANES;\n"
@@ -190,37 +253,46 @@ static const char *kMSL =
 "    device const uchar *row = w + (ulong)r * (ulong)row_bytes;\n"
 "    int nblk = cols / 256;\n"
 "    float acc = 0.0f;\n"
-"    for (int b = 0; b < nblk; b++) {\n"
+"    for (int b = lane; b < nblk; b += LANES) {\n"
 "        device const uchar *blk = row + b * 210;\n"
 "        float d = h2f(ushort(blk[208]) | (ushort(blk[209]) << 8));\n"
 "        device const uchar *ql = blk;\n"
 "        device const uchar *qh = blk + 128;\n"
 "        device const char *sc = (device const char *)(blk + 192);\n"
 "        device const float *xb = x + b * 256;\n"
-"        int is = lane / 16;\n"
+"        float a = 0.0f;\n"
 "        for (int hh = 0; hh < 2; hh++) {\n"
 "            device const uchar *qlh = ql + hh * 64;\n"
 "            device const uchar *qhh = qh + hh * 32;\n"
 "            device const float *xh = xb + hh * 128;\n"
-"            uchar b0 = qlh[lane];\n"
-"            uchar b1 = qlh[lane + 32];\n"
-"            uchar hb = qhh[lane];\n"
-"            int q1 = int((b0 & 0x0F) | (((hb >> 0) & 3) << 4)) - 32;\n"
-"            int q2 = int((b1 & 0x0F) | (((hb >> 2) & 3) << 4)) - 32;\n"
-"            int q3 = int((b0 >> 4) | (((hb >> 4) & 3) << 4)) - 32;\n"
-"            int q4 = int((b1 >> 4) | (((hb >> 6) & 3) << 4)) - 32;\n"
-"            float dsc1 = d * float(sc[hh * 8 + is]);\n"
-"            float dsc2 = d * float(sc[hh * 8 + is + 2]);\n"
-"            float dsc3 = d * float(sc[hh * 8 + is + 4]);\n"
-"            float dsc4 = d * float(sc[hh * 8 + is + 6]);\n"
-"            acc += dsc1 * float(q1) * xh[lane];\n"
-"            acc += dsc2 * float(q2) * xh[lane + 32];\n"
-"            acc += dsc3 * float(q3) * xh[lane + 64];\n"
-"            acc += dsc4 * float(q4) * xh[lane + 96];\n"
+"            for (int i = 0; i < 32; i++) {\n"
+"                int is = i / 16;\n"
+"                uchar b0 = qlh[i];\n"
+"                uchar b1 = qlh[i + 32];\n"
+"                uchar hb = qhh[i];\n"
+"                int q1 = int((b0 & 0x0F) | (((hb >> 0) & 3) << 4)) - 32;\n"
+"                int q2 = int((b1 & 0x0F) | (((hb >> 2) & 3) << 4)) - 32;\n"
+"                int q3 = int((b0 >> 4) | (((hb >> 4) & 3) << 4)) - 32;\n"
+"                int q4 = int((b1 >> 4) | (((hb >> 6) & 3) << 4)) - 32;\n"
+"                float dsc1 = d * float(sc[hh * 8 + is]);\n"
+"                float dsc2 = d * float(sc[hh * 8 + is + 2]);\n"
+"                float dsc3 = d * float(sc[hh * 8 + is + 4]);\n"
+"                float dsc4 = d * float(sc[hh * 8 + is + 6]);\n"
+"                a += dsc1 * float(q1) * xh[i];\n"
+"                a += dsc2 * float(q2) * xh[i + 32];\n"
+"                a += dsc3 * float(q3) * xh[i + 64];\n"
+"                a += dsc4 * float(q4) * xh[i + 96];\n"
+"            }\n"
 "        }\n"
+"        acc += a;\n"
 "    }\n"
 "    float s = simd_sum(acc);\n"
-"    if (lane == 0) { out[r] = s; }\n"
+"    if (lane == 0) {\n"
+"        float v = s;\n"
+"        if (has_bias) { v += bias[r]; }\n"
+"        if (has_res) { v += res[r]; }\n"
+"        out[r] = v;\n"
+"    }\n"
 "}\n"
 "\n"
 "kernel void gemv_f32(device const float *w [[buffer(0)]],\n"
@@ -229,6 +301,10 @@ static const char *kMSL =
 "                     constant int &cols [[buffer(3)]],\n"
 "                     constant int &row_bytes [[buffer(4)]],\n"
 "                     constant int &rows [[buffer(5)]],\n"
+"                     device const float *bias [[buffer(6)]],\n"
+"                     constant int &has_bias [[buffer(7)]],\n"
+"                     device const float *res [[buffer(8)]],\n"
+"                     constant int &has_res [[buffer(9)]],\n"
 "                     uint tg [[threadgroup_position_in_grid]],\n"
 "                     uint ti [[thread_index_in_threadgroup]]) {\n"
 "    int r = int(tg) * RPT + int(ti) / LANES;\n"
@@ -240,7 +316,12 @@ static const char *kMSL =
 "    float acc = 0.0f;\n"
 "    for (int i = lane; i < cols; i += LANES) { acc += row[i] * x[i]; }\n"
 "    float s = simd_sum(acc);\n"
-"    if (lane == 0) { out[r] = s; }\n"
+"    if (lane == 0) {\n"
+"        float v = s;\n"
+"        if (has_bias) { v += bias[r]; }\n"
+"        if (has_res) { v += res[r]; }\n"
+"        out[r] = v;\n"
+"    }\n"
 "}\n"
 "\n"
 "kernel void gemv_f16(device const uchar *w [[buffer(0)]],\n"
@@ -249,6 +330,10 @@ static const char *kMSL =
 "                     constant int &cols [[buffer(3)]],\n"
 "                     constant int &row_bytes [[buffer(4)]],\n"
 "                     constant int &rows [[buffer(5)]],\n"
+"                     device const float *bias [[buffer(6)]],\n"
+"                     constant int &has_bias [[buffer(7)]],\n"
+"                     device const float *res [[buffer(8)]],\n"
+"                     constant int &has_res [[buffer(9)]],\n"
 "                     uint tg [[threadgroup_position_in_grid]],\n"
 "                     uint ti [[thread_index_in_threadgroup]]) {\n"
 "    int r = int(tg) * RPT + int(ti) / LANES;\n"
@@ -260,8 +345,14 @@ static const char *kMSL =
 "    float acc = 0.0f;\n"
 "    for (int i = lane; i < cols; i += LANES) { acc += float(row[i]) * x[i]; }\n"
 "    float s = simd_sum(acc);\n"
-"    if (lane == 0) { out[r] = s; }\n"
-"}\n";
+"    if (lane == 0) {\n"
+"        float v = s;\n"
+"        if (has_bias) { v += bias[r]; }\n"
+"        if (has_res) { v += res[r]; }\n"
+"        out[r] = v;\n"
+"    }\n"
+"}\n"
+;
 
 /* Kernels for the GPU-resident token. The activations are float4-aligned
  * offsets into one shared workspace buffer, so the CPU can read the logits and
@@ -277,12 +368,25 @@ static const char *kGPUKernels =
 "                    device float *y [[buffer(2)]],\n"
 "                    constant int &n [[buffer(3)]],\n"
 "                    constant float &eps [[buffer(4)]],\n"
-"                    uint lane [[thread_index_in_threadgroup]]) {\n"
+"                    uint tid [[thread_index_in_threadgroup]],\n"
+"                    uint tpg [[threads_per_threadgroup]]) {\n"
+"    uint lane = tid & 31;\n"
+"    uint sid = tid >> 5;\n"
+"    uint nsg = tpg >> 5;\n"
 "    float ss = 0.0f;\n"
-"    for (int i = int(lane); i < n; i += 32) { ss += x[i] * x[i]; }\n"
-"    float s = simd_sum(ss);\n"
-"    float inv = 1.0f / sqrt(s / float(n) + eps);\n"
-"    for (int i = int(lane); i < n; i += 32) { y[i] = x[i] * inv * w[i]; }\n"
+"    for (int i = int(tid); i < n; i += int(tpg)) { ss += x[i] * x[i]; }\n"
+"    ss = simd_sum(ss);\n"
+"    threadgroup float red[8];\n"
+"    if (lane == 0) { red[sid] = ss; }\n"
+"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    if (sid == 0) {\n"
+"        float v = (lane < nsg) ? red[lane] : 0.0f;\n"
+"        v = simd_sum(v);\n"
+"        if (lane == 0) { red[0] = v; }\n"
+"    }\n"
+"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    float inv = 1.0f / sqrt(red[0] / float(n) + eps);\n"
+"    for (int i = int(tid); i < n; i += int(tpg)) { y[i] = x[i] * inv * w[i]; }\n"
 "}\n"
 "\n"
 "kernel void rope(device float *x [[buffer(0)]],\n"
@@ -339,7 +443,9 @@ static const char *kGPUKernels =
 "    vc[o] = half(vs[gid]);\n"
 "}\n"
 "\n"
-"// One threadgroup per query head; thread tid owns positions tid, tid+128, ...\n"
+"// One thread per (query head, position): nh*(pos+1) threads, not nh\n"
+"// threadgroups. The whole grid would otherwise sit on 14 cores and expose\n"
+"// the per-score latency.\n"
 "kernel void attn_dots(device const float *q [[buffer(0)]],\n"
 "                      device const half *kc [[buffer(1)]],\n"
 "                      device float *sc [[buffer(2)]],\n"
@@ -349,21 +455,20 @@ static const char *kGPUKernels =
 "                      constant int &layer [[buffer(6)]],\n"
 "                      constant int &pos [[buffer(7)]],\n"
 "                      constant int &group [[buffer(8)]],\n"
-"                      uint tg [[threadgroup_position_in_grid]],\n"
-"                      uint tid [[thread_index_in_threadgroup]]) {\n"
-"    int h = int(tg);\n"
+"                      constant int &total [[buffer(9)]],\n"
+"                      uint gid [[thread_position_in_grid]]) {\n"
+"    if (int(gid) >= total) { return; }\n"
+"    int n = pos + 1;\n"
+"    int h = int(gid) / n;\n"
+"    int j = int(gid) - h * n;\n"
 "    int kvh = h / group;\n"
 "    device const float *qh = q + h * hd;\n"
 "    device const half *kb = kc +\n"
-"        ((ulong)layer * ulong(nkv) + ulong(kvh)) * ulong(ctx) * ulong(hd);\n"
-"    device float *sb = sc + (ulong)h * ulong(ctx);\n"
-"    for (int j = int(tid); j <= pos; j += 128) {\n"
-"        float s = 0.0f;\n"
-"        for (int d = 0; d < hd; d++) {\n"
-"            s += qh[d] * float(kb[ulong(j) * ulong(hd) + ulong(d)]);\n"
-"        }\n"
-"        sb[j] = s;\n"
-"    }\n"
+"        ((ulong)layer * ulong(nkv) + ulong(kvh)) * ulong(ctx) * ulong(hd)\n"
+"        + ulong(j) * ulong(hd);\n"
+"    float s = 0.0f;\n"
+"    for (int d = 0; d < hd; d++) { s += qh[d] * float(kb[d]); }\n"
+"    sc[(ulong)h * ulong(ctx) + ulong(j)] = s;\n"
 "}\n"
 "\n"
 "kernel void attn_softmax(device float *sc [[buffer(0)]],\n"
@@ -387,6 +492,8 @@ static const char *kGPUKernels =
 "    for (int j = int(lane); j < n; j += 32) { s[j] *= inv; }\n"
 "}\n"
 "\n"
+"// Split the position loop across rsplit threads per output dim so the 14\n"
+"// heads do not leave the GPU idle; the partial sums reduce in shared memory.\n"
 "kernel void attn_accum(device const float *sc [[buffer(0)]],\n"
 "                       device const half *vc [[buffer(1)]],\n"
 "                       device float *out [[buffer(2)]],\n"
@@ -396,20 +503,31 @@ static const char *kGPUKernels =
 "                       constant int &layer [[buffer(6)]],\n"
 "                       constant int &pos [[buffer(7)]],\n"
 "                       constant int &group [[buffer(8)]],\n"
+"                       constant int &rsplit [[buffer(9)]],\n"
 "                       uint tg [[threadgroup_position_in_grid]],\n"
 "                       uint tid [[thread_index_in_threadgroup]]) {\n"
 "    int h = int(tg);\n"
 "    int kvh = h / group;\n"
+"    int n = pos + 1;\n"
 "    device const float *s = sc + (ulong)h * ulong(ctx);\n"
 "    device const half *vb = vc +\n"
 "        ((ulong)layer * ulong(nkv) + ulong(kvh)) * ulong(ctx) * ulong(hd);\n"
-"    device float *o = out + h * hd;\n"
-"    for (int d = int(tid); d < hd; d += 128) {\n"
-"        float a = 0.0f;\n"
-"        for (int j = 0; j <= pos; j++) {\n"
-"            a += s[j] * float(vb[ulong(j) * ulong(hd) + ulong(d)]);\n"
-"        }\n"
-"        o[d] = a;\n"
+"    int d = int(tid) % hd;\n"
+"    int r = int(tid) / hd;\n"
+"    int chunk = (n + rsplit - 1) / rsplit;\n"
+"    int lo = r * chunk;\n"
+"    int hi = min(n, lo + chunk);\n"
+"    float a = 0.0f;\n"
+"    for (int j = lo; j < hi; j++) {\n"
+"        a += s[j] * float(vb[ulong(j) * ulong(hd) + ulong(d)]);\n"
+"    }\n"
+"    threadgroup float part[1024];\n"
+"    part[int(tid)] = a;\n"
+"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    if (r == 0) {\n"
+"        float sum = a;\n"
+"        for (int rr = 1; rr < rsplit; rr++) { sum += part[d + rr * hd]; }\n"
+"        out[h * hd + d] = sum;\n"
 "    }\n"
 "}\n";
 
@@ -443,7 +561,7 @@ typedef struct {
     const void *key;
     id<MTLBuffer> buf;
 } weight_entry;
-static weight_entry g_wcache[512];
+static weight_entry g_wcache[2048];
 static int g_nwcache;
 
 /* Reused activation / output buffers. */
@@ -558,7 +676,7 @@ static id<MTLBuffer> weight_buffer(const void *w, size_t len) {
                                          length:len
                                         options:MTLResourceStorageModeShared];
     if (b == nil) { return nil; }
-    if (g_nwcache < 512) {
+    if (g_nwcache < 2048) {
         g_wcache[g_nwcache].key = w;
         g_wcache[g_nwcache].buf = b;
         g_nwcache++;
@@ -632,9 +750,14 @@ static int run_jobs(gemv_job *jobs, int n, int64_t cols, const float *x) {
         [enc setBytes:&cols_i length:sizeof(cols_i) atIndex:3];
         [enc setBytes:&rb_i length:sizeof(rb_i) atIndex:4];
         [enc setBytes:&rows_i length:sizeof(rows_i) atIndex:5];
+        [enc setBuffer:xbuf offset:0 atIndex:6];   // no bias on this path
+        int hb0 = 0;
+        [enc setBytes:&hb0 length:sizeof(hb0) atIndex:7];
+        [enc setBuffer:xbuf offset:0 atIndex:8];   // no residual either
+        [enc setBytes:&hb0 length:sizeof(hb0) atIndex:9];
         NSUInteger groups = ((NSUInteger)j->rows + ROWS_PER_TG - 1) / ROWS_PER_TG;
         [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(LANES * ROWS_PER_TG, 1, 1)];
+            threadsPerThreadgroup:MTLSizeMake(TG_THREADS, 1, 1)];
         off += (size_t)j->rows * 4;
     }
     [enc endEncoding];
@@ -720,6 +843,12 @@ int aig_metal_gpu_end(void) {
     g_stat_wall_ns += t1 - t0;
     g_stat_gpu_ns += (g_cb.GPUEndTime - g_cb.GPUStartTime) * 1e9;
     int ok = g_cb.status == MTLCommandBufferStatusCompleted;
+    if (getenv("AIG_METAL_STATS") != NULL && g_stat_calls > 0 &&
+            (g_stat_calls % 16) == 0) {
+        fprintf(stderr, "gguf metal: gpu %.2f ms, wall %.2f ms per token\n",
+                g_stat_gpu_ns / g_stat_calls / 1e6,
+                g_stat_wall_ns / g_stat_calls / 1e6);
+    }
     g_in_frame = 0;
     g_cb = nil;
     g_enc = nil;
@@ -774,9 +903,9 @@ int aig_metal_gpu_kv_reset(int64_t kv) {
     return 0;
 }
 
-int aig_metal_gpu_linear(const void *w, uint32_t type, int64_t row_bytes,
-                         int64_t cols, int64_t rows, const float *bias,
-                         int64_t src, int64_t dst) {
+static int gpu_linear_run(const void *w, uint32_t type, int64_t row_bytes,
+                          int64_t cols, int64_t rows, const float *bias,
+                          int64_t src, int64_t dst, int64_t res) {
     if (!g_in_frame || src < 0 || dst < 0 || rows <= 0 || cols <= 0) { return 0; }
     id<MTLComputePipelineState> pipe = pipe_for(type);
     if (pipe == nil) { return 0; }
@@ -790,19 +919,39 @@ int aig_metal_gpu_linear(const void *w, uint32_t type, int64_t row_bytes,
     [g_enc setBytes:&c length:sizeof(c) atIndex:3];
     [g_enc setBytes:&rb length:sizeof(rb) atIndex:4];
     [g_enc setBytes:&r length:sizeof(r) atIndex:5];
-    enc_groups(pipe, (NSUInteger)((rows + ROWS_PER_TG - 1) / ROWS_PER_TG),
-               LANES * ROWS_PER_TG);
 
+    int hb = 0;
     if (bias != NULL) {
         id<MTLBuffer> bbuf = weight_buffer(bias, (size_t)rows * 4);
         if (bbuf == nil) { return 0; }
-        int n = (int)rows;
-        [g_enc setBuffer:g_ws offset:(NSUInteger)dst * 4 atIndex:0];
-        [g_enc setBuffer:bbuf offset:0 atIndex:1];
-        [g_enc setBytes:&n length:sizeof(n) atIndex:2];
-        enc_threads(g_pi_add, (NSUInteger)rows, 256);
+        [g_enc setBuffer:bbuf offset:0 atIndex:6];
+        hb = 1;
+    } else {
+        [g_enc setBuffer:wbuf offset:0 atIndex:6];
     }
+    [g_enc setBytes:&hb length:sizeof(hb) atIndex:7];
+
+    int hr = (res >= 0) ? 1 : 0;
+    [g_enc setBuffer:g_ws offset:(NSUInteger)(hr ? res : dst) * 4 atIndex:8];
+    [g_enc setBytes:&hr length:sizeof(hr) atIndex:9];
+
+    enc_groups(pipe, (NSUInteger)((rows + ROWS_PER_TG - 1) / ROWS_PER_TG),
+               TG_THREADS);
     return 1;
+}
+
+int aig_metal_gpu_linear(const void *w, uint32_t type, int64_t row_bytes,
+                         int64_t cols, int64_t rows, const float *bias,
+                         int64_t src, int64_t dst) {
+    return gpu_linear_run(w, type, row_bytes, cols, rows, bias, src, dst, -1);
+}
+
+/* dst = dst + w*x, fused into the GEMV so the residual add is not a second
+ * dispatch. `dst` doubles as the residual buffer. */
+int aig_metal_gpu_linear_acc(const void *w, uint32_t type, int64_t row_bytes,
+                             int64_t cols, int64_t rows, int64_t src,
+                             int64_t dst, int64_t res) {
+    return gpu_linear_run(w, type, row_bytes, cols, rows, NULL, src, dst, res);
 }
 
 int aig_metal_gpu_norm(const float *w, int64_t src, int64_t dst, int64_t n,
@@ -816,7 +965,7 @@ int aig_metal_gpu_norm(const float *w, int64_t src, int64_t dst, int64_t n,
     [g_enc setBuffer:g_ws offset:(NSUInteger)dst * 4 atIndex:2];
     [g_enc setBytes:&ni length:sizeof(ni) atIndex:3];
     [g_enc setBytes:&eps length:sizeof(eps) atIndex:4];
-    enc_groups(g_pi_norm, 1, 32);
+    enc_groups(g_pi_norm, 1, 128);
     return 1;
 }
 
@@ -866,7 +1015,9 @@ int aig_metal_gpu_attn(int64_t kv, int64_t layer, int64_t q, int64_t k,
     [g_enc setBytes:&lay length:sizeof(lay) atIndex:6];
     [g_enc setBytes:&p length:sizeof(p) atIndex:7];
     [g_enc setBytes:&group length:sizeof(group) atIndex:8];
-    enc_groups(g_pi_dots, (NSUInteger)nh, 128);
+    int total = (int)(nh * (p + 1));
+    [g_enc setBytes:&total length:sizeof(total) atIndex:9];
+    enc_threads(g_pi_dots, (NSUInteger)total, 128);
 
     [g_enc setBuffer:g_ws offset:(NSUInteger)scores * 4 atIndex:0];
     [g_enc setBytes:&ctx length:sizeof(ctx) atIndex:1];
@@ -882,7 +1033,11 @@ int aig_metal_gpu_attn(int64_t kv, int64_t layer, int64_t q, int64_t k,
     [g_enc setBytes:&lay length:sizeof(lay) atIndex:6];
     [g_enc setBytes:&p length:sizeof(p) atIndex:7];
     [g_enc setBytes:&group length:sizeof(group) atIndex:8];
-    enc_groups(g_pi_accum, (NSUInteger)nh, 128);
+    int rsplit = 4;
+    while (hdi * rsplit > 256 && rsplit > 1) { rsplit--; }
+    while (hdi * (rsplit + 1) <= 256) { rsplit++; }
+    [g_enc setBytes:&rsplit length:sizeof(rsplit) atIndex:9];
+    enc_groups(g_pi_accum, (NSUInteger)nh, (NSUInteger)(hdi * rsplit));
     return 1;
 }
 
