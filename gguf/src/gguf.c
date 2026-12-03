@@ -112,6 +112,7 @@ typedef struct { uint8_t *data; int64_t len; } sl_u8;
 #define GGUF_Q6_K 14
 #define GGUF_TQ1_0 34
 #define GGUF_TQ2_0 35
+#define GGUF_I2_S  36   /* bitnet.cpp's ternary format: 2 bits, no scale */
 
 typedef struct {
     char     name[96];
@@ -988,7 +989,7 @@ static int64_t type_block(uint32_t t) {
     }
     if (t == GGUF_Q2_K || t == GGUF_Q3_K || t == GGUF_Q4_K ||
             t == GGUF_Q5_K || t == GGUF_Q6_K ||
-            t == GGUF_TQ1_0 || t == GGUF_TQ2_0) {
+            t == GGUF_TQ1_0 || t == GGUF_TQ2_0 || t == GGUF_I2_S) {
         return 256;
     }
     return 1;
@@ -1007,6 +1008,7 @@ static int64_t type_block_bytes(uint32_t t) {
     if (t == GGUF_Q6_K) { return 210; }
     if (t == GGUF_TQ1_0) { return 54; }
     if (t == GGUF_TQ2_0) { return 66; }
+    if (t == GGUF_I2_S)  { return 64; }  /* 256 values, 2 bits each */
     return 0;
 }
 
@@ -1072,6 +1074,25 @@ static void deq_tq2_0(const uint8_t *p, float *out, int64_t ne) {
     }
 }
 
+/* I2_S is bitnet.cpp's ternary format: four 2-bit codes per byte, 64 bytes
+ * per 256 weights. bitnet.cpp packs per row in 128-value blocks of 32 bytes
+ * (ggml-bitnet-mad.cpp, ACT_PARALLEL x86 path): byte j carries weights
+ * j, j+32, j+64 and j+96 in bit fields [7:6], [5:4], [3:2] and [1:0], i.e.
+ * MSB first. Codes 0/1/2 mean -1/0/+1. There is no scale field -- BitNet's
+ * RMSNorm makes a uniform weight scale cancel, so the converter drops it. */
+static void deq_i2_s(const uint8_t *p, float *y, int64_t ne) {
+    for (int64_t b = 0; b < ne / 128; b++) {
+        const uint8_t *qs = p + b * 32;
+        float *o = y + b * 128;
+        for (int j = 0; j < 32; j++) {
+            o[j]      = (float)(((qs[j] >> 6) & 3) - 1);
+            o[j + 32] = (float)(((qs[j] >> 4) & 3) - 1);
+            o[j + 64] = (float)(((qs[j] >> 2) & 3) - 1);
+            o[j + 96] = (float)((qs[j] & 3) - 1);
+        }
+    }
+}
+
 /* Expand one row of a tensor into f32. Used for the token embedding, whose
  * row is one token, and for 1-D vectors. */
 static int dequant_row(const Tensor *t, int64_t row, float *dst, int64_t cols) {
@@ -1099,6 +1120,7 @@ static int dequant_row(const Tensor *t, int64_t row, float *dst, int64_t cols) {
         case GGUF_Q6_K: deq_q6_K(p, dst, cols); return 1;
         case GGUF_TQ1_0: deq_tq1_0(p, dst, cols); return 1;
         case GGUF_TQ2_0: deq_tq2_0(p, dst, cols); return 1;
+        case GGUF_I2_S:  deq_i2_s(p, dst, cols); return 1;
         default: return 0;
     }
 }
@@ -1108,7 +1130,7 @@ static int type_supported(uint32_t t) {
         t == GGUF_Q4_1 || t == GGUF_Q5_0 || t == GGUF_Q5_1 ||
         t == GGUF_Q8_0 || t == GGUF_Q2_K || t == GGUF_Q3_K ||
         t == GGUF_Q4_K || t == GGUF_Q5_K || t == GGUF_Q6_K ||
-        t == GGUF_TQ1_0 || t == GGUF_TQ2_0;
+        t == GGUF_TQ1_0 || t == GGUF_TQ2_0 || t == GGUF_I2_S;
 }
 
 /* ---- generic metadata and tensor tables --------------------------------- *
@@ -1555,6 +1577,30 @@ static float dot_tq2_0_row(const uint8_t *row, int64_t cols,
     return y;
 }
 
+/* I2_S row: 128 weights per block (32 bytes), so one block spans four
+ * activation groups of 32.
+ * The ternary value needs no scale, only the activation group scale. */
+static float dot_i2_s_row(const uint8_t *row, int64_t cols,
+        const int8_t *qx, const float *qdx) {
+    float y = 0.0f;
+    for (int64_t b = 0; b < cols / 128; b++) {
+        const uint8_t *qs = row + b * 32;
+        const int8_t *x = qx + b * 128;
+        const float *dx = qdx + b * 4;
+        int32_t acc[4];
+        for (int g = 0; g < 4; g++) { acc[g] = 0; }
+        for (int j = 0; j < 32; j++) {
+            const uint8_t byte = qs[j];
+            acc[0] += (int)(((byte >> 6) & 3) - 1) * (int)x[j];
+            acc[1] += (int)(((byte >> 4) & 3) - 1) * (int)x[j + 32];
+            acc[2] += (int)(((byte >> 2) & 3) - 1) * (int)x[j + 64];
+            acc[3] += (int)((byte & 3) - 1) * (int)x[j + 96];
+        }
+        for (int g = 0; g < 4; g++) { y += (float)acc[g] * dx[g]; }
+    }
+    return y;
+}
+
 /* Q4_0 row: 32 values, 4-bit q in 0..15 minus 8. The dot needs the block sum
  * of the activation for the constant term. */
 static float dot_q4_0_row(const uint8_t *row, int64_t cols,
@@ -1909,6 +1955,7 @@ int64_t aig_gguf_linear(int64_t h, int64_t bh, sl_f32 x, sl_f32 dst) {
             case GGUF_Q6_K: s = dot_q6_K_row(row, cols, g_qx, g_qdx); break;
             case GGUF_TQ1_0: s = dot_tq1_0_row(row, cols, g_qx, g_qdx); break;
             case GGUF_TQ2_0: s = dot_tq2_0_row(row, cols, g_qx, g_qdx); break;
+            case GGUF_I2_S:  s = dot_i2_s_row(row, cols, g_qx, g_qdx); break;
             default: s = 0.0f; break;
         }
         out[r] = s + (bias ? bias[r] : 0.0f);
@@ -2059,6 +2106,10 @@ int64_t aig_gguf_linear_batch(int64_t h, int64_t bh, sl_f32 x,
                     break;
                 case GGUF_TQ2_0:
                     s = dot_tq2_0_row(row, cols,
+                        g_qx_b + tb * cols, g_qdx_b + tb * (cols / 32));
+                    break;
+                case GGUF_I2_S:
+                    s = dot_i2_s_row(row, cols,
                         g_qx_b + tb * cols, g_qdx_b + tb * (cols / 32));
                     break;
                 default: s = 0.0f; break;

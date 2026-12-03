@@ -111,7 +111,15 @@ End-to-end logits on a requantised Qwen cannot gate these kernels: ternarising
 TQ1_0 file and on its own F16 dequantisation of that file agree only to cosine
 0.71. Real validation needs a BitNet checkpoint (TQ weights are its native
 weights), which also needs the BitNet forward (`attn_sub_norm` /`ffn_sub_norm`).
-That is stage-1 architecture work, tracked in
+
+**I2_S (type 36) is implemented and validated end to end.** Its layout is
+bitnet.cpp's: per row, 128 values per 32-byte block, four 2-bit codes per byte,
+MSB first (byte *j* = weights *j*, *j*+32, *j*+64, *j*+96), code 0/1/2 = −1/0/+1,
+no scale. On `microsoft/bitnet-b1.58-2B-4T` (`ggml-model-i2_s.gguf`) our logits
+against llama.cpp on a Q8_0 recode of the same weights agree at **cosine
+0.999997, max|d| 0.088, top-1 identical**, and the engine generates coherent
+English. The recode shares the I2_S unpack, so it gates the forward and the
+GEMV; the layout is gated by coherent output and by the reference source. See
 [architecture-plan.md](architecture-plan.md) §5.
 
 Adding a type is mechanical once the reference dequantiser is in hand: one

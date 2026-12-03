@@ -255,30 +255,38 @@ goose run tests/linear_cmp.goose -- MODEL.gguf   # 控制变量对比
 
 ## 后续任务（正在进行）
 
-### 1. BitNet —— 当前主线
+### 1. BitNet —— 已完成
 
-三个子步骤：
+`microsoft/bitnet-b1.58-2B-4T`（`ggml-model-i2_s.gguf`，1.1 GB，I2_S）已跑通：
 
-1. **模型下载**：`microsoft/bitnet-b1.58-2B-4T-gguf`（只有 I2_S 格式）下到
-   `/Volumes/aiModel/LLModels/aigoose-models/`。I2_S 本引擎还不读，所以先用
-   `llama-quantize --allow-requantize … TQ1_0` 转成 TQ1_0——三元权重是原生的，
-   转换只重排块、不改数值。转换产物也叫作端到端门禁文件。
-2. **BitNet forward**：Llama-like，但多两条 sub-norm：
-   `attn_sub_norm`（attn 投影之后、RoPE/attention 之前）和
-   `ffn_sub_norm`（gate·up 之后、down 之前）。需要：
-   - `model.goose` 里按 arch 记录这两个张量句柄（arch 是 `bitnet`，不是 `qwen2`）
-   - `forward.goose` 在对应位置插两个 RMSNorm
-   - `gguf.goose` 的 arch 绑定表加 bitnet 的 tensor 名映射
-3. **验收**：同一 prompt 与 llama.cpp 比 logits，cosine ≥ 0.999、top-1 相同。
-   这次模型是真三元，logits 不再混沌，指标有效。
+- **I2_S（type 36）**：bitnet.cpp 每行 128 值/32 字节，每字节 4 个 2-bit 码，
+  **MSB 在前**（byte j = 权重 j, j+32, j+64, j+96，字段 [7:6][5:4][3:2][1:0]，
+  码 0/1/2 = −1/0/+1，无 scale）。布局取自 `ggml-bitnet-mad.cpp`（`ACT_PARALLEL`，
+  `gemm-config.h` 无条件定义）。早期用 256/64/LSB 的猜测会得到“流畅的乱码”。
+- **forward**：`attn_sub_norm`（attention 输出、宽 n_embd、在 `wo` 之前）与
+  `ffn_sub_norm`（`silu(gate)·up`、宽 n_ff、在 `down` 之前）。
+- **验收**：本引擎在原始 I2_S 上的 logits，对比 llama.cpp 在同一权重 Q8_0 重编码上
+  的 logits：**cosine 0.999997、max|d| 0.088、top-1 相同**；生成连贯英文。
+  重编码共用同一套 I2_S 解包，所以门禁的是 forward 与 GEMV；布局由连贯输出和
+  逐字对照参考源码保证。
+- 未做 batch：`forward_batch_into` 对 BitNet 回退为逐 token `forward_into`（正确，prefill 慢）。
 
-### 2. Metal —— BitNet 之后
+注意：`/Volumes/aiModel` 是可移除卷，调试中途曾被卸载；模型需重新挂载。
 
-- 在 `gguf.c` 旁新增 `.metal` shader + 一个小 Objective-C 桥，放
-  `gguf/src/gguf-metal.mm`，由 `gguf.build` 一起编译
-- 先做量化 GEMV（Q4_K/Q6_K/Q8_0 + TQ），再做 attention；f16 KV 已是 GPU 友好布局
-- `aig_gguf_linear(_batch)` 按“是否有 Metal 上下文”分派，CPU 路径保持为参考实现
-- 目标：decode 从 ~76 tok/s 到 150+ tok/s（llama.cpp Metal 约 180）
+### 2. Metal —— 下一步
+
+约束（已确认）：`gguf.build` 只编译 `.c`；`.mm`/C++ 走 CMake 或单独 dylib；
+本机 `xcrun --find metal` **没有** Metal 离线编译器，但运行时
+`newLibraryWithSource:`（MTLDevice）可以在进程内编译 MSL。
+
+- 首选：把 gguf 改成 `cmake_target` 的 CMake 包，`CMakeLists.txt` 同时编
+  `src/gguf.c` 与 `src/gguf-metal.mm`，链接 `-framework Metal -framework Foundation`；
+  MSL 源码内嵌为字符串，运行时编译（不依赖离线金属编译器）。
+- 次选：单独编 `gguf-metal.dylib`（ObjC++ + frameworks），Goose 侧用
+  `dylibs` + `extern` 块载入。较脆，不推荐。
+- 先做量化 GEMV（Q4_K/Q6_K/Q8_0/I2_S），再做 attention；f16 KV 已便于 GPU。
+- `aig_gguf_linear(_batch)` 按“是否有 Metal 上下文”分派，CPU 路径保持为参考实现。
+- 目标：decode 从 ~76 tok/s 到 150+ tok/s（llama.cpp Metal 约 180）。
 
 ### 3. P7 serving
 

@@ -75,6 +75,7 @@ fn prefix(arch: Arch) -> u8[>..] {
         Llama => { return str("llama."); },
         Qwen3 => { return str("qwen3."); },
         Gemma => { return str("gemma3."); },
+        Bitnet => { return str("bitnet-b1.58."); },
         _ => { return str(""); },
     }
 }
@@ -113,7 +114,12 @@ fn read_spec() -> Spec {
         fail(str("gguf: architecture \"", name[..], "\" is not supported"));
     }
 
-    let p = prefix(arch);
+    var p = prefix(arch);
+    // The BitNet family ships under two arch strings: `bitnet-b1.58` (the
+    // Microsoft conversion) and `bitnet` (what llama.cpp calls it).
+    if arch == Arch.Bitnet && meta_int_pref(p[..], "embedding_length") < 0 {
+        p = str("bitnet.");
+    }
     var s = Spec {
         arch: arch,
         n_vocab:   meta_array_len(meta_find("tokenizer.ggml.tokens")),

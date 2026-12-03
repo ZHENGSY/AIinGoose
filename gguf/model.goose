@@ -22,8 +22,10 @@ struct LayerTensors {
     wv:        i64, bv: i64,
     wo:        i64,
     q_norm:    i64, k_norm: i64,
+    attn_sub:  i64,  // BitNet: norm over the attention output, before wo
     ff_norm:   i64,
     w1:        i64, w3: i64, w2: i64,
+    ffn_sub:   i64,  // BitNet: norm over silu(gate)*up, before down
 }
 
 struct QwenModel {
@@ -43,8 +45,25 @@ fn zero_layer() -> LayerTensors {
     return LayerTensors {
         attn_norm: 0, wq: 0, bq: 0, wk: 0, bk: 0, wv: 0, bv: 0, wo: 0,
         q_norm:    0, k_norm: 0,
+        attn_sub:  0,
         ff_norm:   0, w1: 0, w3: 0, w2: 0,
+        ffn_sub:   0,
     };
+}
+
+// Where the sub-norm scales live in `mem`. BitNet normalises the attention
+// output and the SwiGLU product, and the latter is not n_embd wide, so they get
+// their own regions after the QK-norm weights. Every model reserves them.
+fn attn_sub_base(cfg: const Spec) -> i64 {
+    return (2 * cfg.n_layer + 1) * cfg.n_embd + 2 * cfg.n_layer * cfg.head_dim;
+}
+
+fn ffn_sub_base(cfg: const Spec) -> i64 {
+    return attn_sub_base(cfg) + cfg.n_layer * cfg.q_dim;
+}
+
+fn mem_size(cfg: const Spec) -> i64 {
+    return ffn_sub_base(cfg) + cfg.n_layer * cfg.n_ff;
 }
 
 // Open the container alone, for probing. `load` adds the spec and bindings.
@@ -106,10 +125,12 @@ fn load(path: const u8[:], ctx: i64) -> QwenModel {
         lt.wo = tensor_find(str("blk.", l, ".attn_output.weight")[..]);
         lt.q_norm = tensor_find(str("blk.", l, ".attn_q_norm.weight")[..]);
         lt.k_norm = tensor_find(str("blk.", l, ".attn_k_norm.weight")[..]);
+        lt.attn_sub = tensor_find(str("blk.", l, ".attn_sub_norm.weight")[..]);
         lt.ff_norm = tensor_find(str("blk.", l, ".ffn_norm.weight")[..]);
         lt.w1 = tensor_find(str("blk.", l, ".ffn_gate.weight")[..]);
         lt.w3 = tensor_find(str("blk.", l, ".ffn_up.weight")[..]);
         lt.w2 = tensor_find(str("blk.", l, ".ffn_down.weight")[..]);
+        lt.ffn_sub = tensor_find(str("blk.", l, ".ffn_sub_norm.weight")[..]);
         if lt.attn_norm < 0 || lt.wq < 0 || lt.wk < 0 || lt.wv < 0 ||
                 lt.wo < 0 || lt.ff_norm < 0 || lt.w1 < 0 || lt.w3 < 0 ||
                 lt.w2 < 0 {
@@ -126,7 +147,7 @@ fn load(path: const u8[:], ctx: i64) -> QwenModel {
 
     let ne = cfg.n_embd;
     let hd = cfg.head_dim;
-    m.mem.resize((2 * cfg.n_layer + 1) * ne + 2 * cfg.n_layer * hd, 0.0);
+    m.mem.resize(mem_size(cfg), 0.0);
 
     // Copies of the norm scales: they are read on every token, so keeping them
     // in Goose memory costs 176 KB and saves three C calls per layer.
@@ -153,6 +174,21 @@ fn load(path: const u8[:], ctx: i64) -> QwenModel {
         }
     }
     m.cfg.qk_norm = m.layers[0].q_norm >= 0 && m.layers[0].k_norm >= 0;
+
+    // BitNet's two extra norms, copied like the others: one over Q, one over
+    // the SwiGLU product.
+    let asb = attn_sub_base(cfg);
+    let fsb = ffn_sub_base(cfg);
+    for l in cfg.n_layer {
+        if m.layers[l].attn_sub >= 0 {
+            var w = m.mem[asb + l * cfg.q_dim..asb + (l + 1) * cfg.q_dim];
+            aig_gguf_copy(m.layers[l].attn_sub, w);
+        }
+        if m.layers[l].ffn_sub >= 0 {
+            var w = m.mem[fsb + l * cfg.n_ff..fsb + (l + 1) * cfg.n_ff];
+            aig_gguf_copy(m.layers[l].ffn_sub, w);
+        }
+    }
 
     // RoPE frequencies, computed once.
     let half = cfg.head_dim / 2;

@@ -14,6 +14,7 @@ namespace gguf;
 import std;
 import math;
 import capi;
+import spec;
 import model;
 
 // Rotary embedding of one head, NeoX style: dimension i pairs with i + half.
@@ -62,7 +63,8 @@ fn forward_into(m: QwenModel&, token: i64, logits: f32[:]) {
     // x ne | h ne | q qd | attn qd | k kv | v kv | g1 nf | g3 nf |
     // norm hd | cos half | sin half | scores ctx
     var scratch: f32[>..] = [];
-    scratch.resize(2 * ne + 2 * qd + 2 * kv_dim + 2 * nf + hd + 2 * half + m.ctx, 0.0);
+    scratch.resize(2 * ne + 2 * qd + 2 * kv_dim + 2 * nf + hd + 2 * half +
+        m.ctx, 0.0);
     var off: i64 = 0;
     var x = scratch[off..off + ne];            off += ne;
     var h = scratch[off..off + ne];            off += ne;
@@ -122,6 +124,15 @@ fn forward_into(m: QwenModel&, token: i64, logits: f32[:]) {
                 pos + 1, attn[head * hd..head * hd + hd]);
         }
 
+        // BitNet normalises the attention output before wo (n_embd wide).
+        if cfg.arch == Arch.Bitnet {
+            let ab = attn_sub_base(cfg) + l * qd;
+            var ss: f32 = 0.0;
+            for i in qd { ss += attn[i] * attn[i]; }
+            let inv = 1.0 / sqrt(ss / qd + cfg.eps);
+            for i in qd { attn[i] = attn[i] * inv * mem[ab + i]; }
+        }
+
         aig_gguf_linear(lt.wo, -1, attn, h);
         tensor::add_in_place_raw(x, h);
 
@@ -131,6 +142,17 @@ fn forward_into(m: QwenModel&, token: i64, logits: f32[:]) {
         aig_gguf_linear(lt.w1, -1, h, g1);
         aig_gguf_linear(lt.w3, -1, h, g3);
         tensor::silu_mul_into_raw(g1, g1, g3);
+
+        // BitNet: one more RMSNorm over the SwiGLU product, before the down
+        // projection. g1 is exactly n_ff wide, so this is in place.
+        if cfg.arch == Arch.Bitnet {
+            let fb2 = ffn_sub_base(cfg) + l * nf;
+            var ss: f32 = 0.0;
+            for i in nf { ss += g1[i] * g1[i]; }
+            let inv = 1.0 / sqrt(ss / nf + cfg.eps);
+            for i in nf { g1[i] = g1[i] * inv * mem[fb2 + i]; }
+        }
+
         aig_gguf_linear(lt.w2, -1, g1, h);
         tensor::add_in_place_raw(x, h);
     }
@@ -165,6 +187,13 @@ fn forward_batch_into(m: QwenModel&, tokens: const i64[:], chunk: i64,
     if chunk <= 0 || chunk > m.ctx - pos { fail("batch: bad chunk size"); }
     if logits.len != cfg.n_vocab { fail("batch: logits must hold n_vocab"); }
     if tokens.len != chunk { fail("batch: tokens length mismatch"); }
+
+    // BitNet's two extra norms are not folded into the batch path yet; running
+    // the tokens through the per-token forward gives the same result.
+    if cfg.arch == Arch.Bitnet {
+        for t in chunk { forward_into(m, tokens[t], logits); }
+        return;
+    }
 
     var mem = m.mem[..];
 

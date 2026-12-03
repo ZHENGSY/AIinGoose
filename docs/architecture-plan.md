@@ -99,7 +99,7 @@ correctness targets, not laptop workloads.
 | **DeepSeek V3/R1 (V3.2)** | 671B-A37B | MLA compressed KV, shared-expert MoE, YaRN, FP8 | **L** (MLA 4–6 EW + MoE) |
 | **MiniMax (Text-01 / M2 / latest)** | 456B-A46B, M2 | hybrid lightning (linear) + softmax attention, MoE, 1M context | **L** (4–6 EW attention) |
 | **Qwen3-MoE / Qwen3-Next** | 30B-A3B, 235B-A22B, Next 80B-A3B | MoE; Next adds Gated DeltaNet | **M–L** (MoE 1–1.5 EW, Next +3–4) |
-| **BitNet b1.58** | 2B4T | Llama-like forward; ternary weights (TQ1_0/TQ2_0 or bitnet.cpp I2_S) | **S + kernels** (2–3 EW) |
+| **BitNet b1.58** | 2B4T | Llama-like forward; ternary weights (TQ1_0/TQ2_0 or bitnet.cpp I2_S) | **done** — I2_S + forward, cosine 0.999997 |
 
 The "latest" qualifier matters: I cannot verify the 2026 Gemma 4 / GLM / MiniMax
 specs from this offline environment. Each gets a **2–3 day discovery spike**:
@@ -208,9 +208,28 @@ If I2_S is needed, +1–2 EW.
 *Done so far:* the TQ1_0 and TQ2_0 blocks are read and dot-multiplied in the C
 seam (types 34/35, 54 and 66 bytes per 256 values). The dequantiser matches
 `dequantize_row_tq1_0` / `dequantize_row_tq2_0` byte-for-byte and each row dot
-matches the f32 dot of the dequantised row to 1e-7. Remaining: the BitNet
-forward (`attn_sub_norm`, `ffn_sub_norm`) and a real BitNet checkpoint to gate
-the logits end to end.
+matches the f32 dot of the dequantised row to 1e-7.
+
+BitNet is now done end to end on the real checkpoint
+`microsoft/bitnet-b1.58-2B-4T` (its `ggml-model-i2_s.gguf`, 1.1 GB):
+
+- **I2_S (type 36)** is read as bitnet.cpp packs it: per row, 128 values in 32
+  bytes, four 2-bit codes per byte, **MSB first** (byte *j* is weights
+  *j*, *j*+32, *j*+64, *j*+96 in fields [7:6] [5:4] [3:2] [1:0]; code 0/1/2 =
+  −1/0/+1, no scale). The layout comes from `ggml-bitnet-mad.cpp`
+  (`ACT_PARALLEL`, which `gemm-config.h` defines unconditionally). Getting this
+  wrong (an earlier guess used 256-value blocks, stride 64, LSB first) yields
+  fluent-looking garbage; the correct one gives coherent English.
+- **BitNet forward**: `attn_sub_norm` (RMS over the attention output, n_embd,
+  before `wo`) and `ffn_sub_norm` (RMS over `silu(gate)·up`, n_ff, before
+  `down`), per `src/models/bitnet.cpp` of llama.cpp.
+- **Validation**: our logits on the original I2_S file against llama.cpp on a
+  Q8_0 recode of the same weights give **cosine 0.999997, max|d| 0.088, top-1
+  identical**. The recode bakes in the same I2_S unpack, so this gates the
+  forward and the I2_S GEMV; the layout itself is gated by the coherent
+  generation and by matching the reference source verbatim.
+- Not batched yet: `forward_batch_into` falls back to per-token `forward_into`
+  for BitNet (correct, slower prefill).
 
 ## 6. Recommended order
 
