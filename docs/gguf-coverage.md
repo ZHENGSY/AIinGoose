@@ -54,6 +54,17 @@ Two observations:
   path. The chat template is also hard-coded in `cli/main.goose:150` instead
   of read from `tokenizer.chat_template` (a Jinja subset).
 
+### What is measured, not estimated
+
+| checkpoint | arch | result |
+|---|---|---|
+| Qwen2.5-0.5B-Instruct Q4_K_M | `qwen2` | 14-token logits gate vs llama.cpp: cosine 0.999245, top-1 identical, top-10 10/10 |
+| MiniCPM-o-4.5 Q4_K_S (8.2B, 36 layers) | `qwen3` | same 5-token prompt, greedy 6/6 tokens identical to llama.cpp (`12095 13 1084 374 7407 304`); prefill 5 tokens 15.8 s cold (4.8 GB from disk), decode 5.5 tok/s at 512 ctx. The forward is Qwen2 plus per-head `q_norm`/`k_norm`; RoPE base 1e6 from `qwen3.rope.freq_base`. |
+
+The 8B run is the first checkpoint this engine has loaded whose architecture
+is not Qwen2. It exercises the generic metadata reader, the `qwen3.*` spec
+keys, name-bound tensors and the QK-norm path end to end.
+
 ## 3. Subsystem checklist
 
 | # | change | where |
