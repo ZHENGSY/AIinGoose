@@ -29,6 +29,8 @@
 #include <arm_neon.h>
 #endif
 
+#include "gguf-metal.h"
+
 #if defined(__ARM_FEATURE_DOTPROD)
 /* Q5_0 stores the fifth bit of 32 values in four bytes. Expanding a byte into
  * eight 0x10/0x00 lanes is a table lookup, which is cheaper than shifting each
@@ -1927,6 +1929,20 @@ int64_t aig_gguf_linear(int64_t h, int64_t bh, sl_f32 x, sl_f32 dst) {
         }
         bias = (const float *)bt->data;
     }
+
+#if defined(__APPLE__)
+    /* Try the GPU for the big projections before quantising for the CPU.
+     * aig_metal_linear handles the type or declines; on decline we fall
+     * through to the CPU kernel below. */
+    if (aig_metal_ready() &&
+            aig_metal_linear(t->data, t->type, rb, cols, rows,
+                             x.data, dst.data)) {
+        if (bias != NULL) {
+            for (int64_t r = 0; r < rows; r++) { dst.data[r] += bias[r]; }
+        }
+        return 0;
+    }
+#endif
 
     if (t->type != GGUF_F32 && t->type != GGUF_F16) {
         if (!ensure_quant(cols)) { return err("linear: out of memory"); }

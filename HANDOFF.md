@@ -273,20 +273,28 @@ goose run tests/linear_cmp.goose -- MODEL.gguf   # 控制变量对比
 
 注意：`/Volumes/aiModel` 是可移除卷，调试中途曾被卸载；模型需重新挂载。
 
-### 2. Metal —— 下一步
+### 2. Metal —— 已起步（可选路径）
 
-约束（已确认）：`gguf.build` 只编译 `.c`；`.mm`/C++ 走 CMake 或单独 dylib；
-本机 `xcrun --find metal` **没有** Metal 离线编译器，但运行时
-`newLibraryWithSource:`（MTLDevice）可以在进程内编译 MSL。
+约束（已确认）：`gguf.build` 只编译 `.c`；本机 `xcrun --find metal` **没有**
+离线编译器，但运行时 `newLibraryWithSource:`（MTLDevice）可在进程内编译 MSL。
 
-- 首选：把 gguf 改成 `cmake_target` 的 CMake 包，`CMakeLists.txt` 同时编
-  `src/gguf.c` 与 `src/gguf-metal.mm`，链接 `-framework Metal -framework Foundation`；
-  MSL 源码内嵌为字符串，运行时编译（不依赖离线金属编译器）。
-- 次选：单独编 `gguf-metal.dylib`（ObjC++ + frameworks），Goose 侧用
-  `dylibs` + `extern` 块载入。较脆，不推荐。
-- 先做量化 GEMV（Q4_K/Q6_K/Q8_0/I2_S），再做 attention；f16 KV 已便于 GPU。
-- `aig_gguf_linear(_batch)` 按“是否有 Metal 上下文”分派，CPU 路径保持为参考实现。
-- 目标：decode 从 ~76 tok/s 到 150+ tok/s（llama.cpp Metal 约 180）。
+已实现：
+
+- gguf 包改为 `cmake_target` 的 CMake 包（`gguf/CMakeLists.txt`），`src/gguf.c`
+  与 `src/gguf-metal.mm` 一起编，链接 `-framework Metal -framework Foundation`。
+- `src/gguf-metal.{h,mm}`：运行时编译内嵌 MSL，`gemv_q8_0` / `gemv_f32` 两个
+  kernel；权重按指针缓存 MTLBuffer，激活/输出复用一个 shared buffer。
+- `aig_gguf_linear` 在 CPU 量化前尝试 GPU（Q8_0/F32），失败或类型不支持则回落。
+- **数值**：Metal 跑 Q8_0 重编码，对比 llama.cpp cosine **0.999998**、top-1 相同。
+- **默认关闭**：`AIG_METAL=1` 才启用（`AIG_NO_METAL` 优先）。原因：每次投影
+  一个 command buffer 且 `waitUntilCompleted`，总耗时 8.86s 反而慢于 CPU 6.68s。
+
+下一步（要提速到 150+）：
+
+- 每 token 一次 command buffer，批量编码所有投影，最后统一等待（去掉逐层同步）。
+- 权重常驻 GPU（现在按指针缓存，已避免重复上传）；把 f16 embedding 也搬到 GPU。
+- 补 Q4_K/Q6_K/I2_S 的 MSL kernel（主力模型是 q4_k_m），再做 attention。
+- 用一个只测 decode 的基准（不是 dump 程序）来量 tok/s。
 
 ### 3. P7 serving
 
