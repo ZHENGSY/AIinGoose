@@ -3,34 +3,11 @@
 // The C part (src/gguf.c) parses a GGUF file, keeps the quantised tensors
 // where they are in the mapped bytes, and tokenises with the model's own BPE
 // vocabulary. Goose never sees a pointer: a tensor is a small integer handle,
-// which is what the two lookup functions return.
-//
-// Roles:
-//   global  0 token embedding, 1 final norm, 2 output head, 3 output bias
-//   layer   0 attn norm, 1 wq, 2 bq, 3 wk, 4 bk, 5 wv, 6 bv,
-//           7 wo, 8 ffn norm, 9 gate, 10 up, 11 down
+// and the container's metadata and tensor tables are exposed by name.
 
 namespace gguf;
 
 import std;
-
-// Field order is the C struct's; keep the two in step.
-struct Config {
-    n_vocab:   i64,
-    n_embd:    i64,
-    n_head:    i64,
-    n_head_kv: i64,
-    n_layer:   i64,
-    n_ff:      i64,
-    n_ctx:     i64,
-    head_dim:  i64,
-    kv_dim:    i64,
-    eps:       f32,
-    rope_base: f32,
-    eos:       i64,
-    bos:       i64,
-    add_bos:   i64,
-}
 
 fn fail(what: u8[:]) {
     abort(str("gguf: ", what));
@@ -38,9 +15,6 @@ fn fail(what: u8[:]) {
 
 extern fn aig_gguf_open(path: const u8[:]) -> i64;
 extern fn aig_gguf_close() -> i64;
-extern fn aig_gguf_config(out: Config&) -> i64;
-extern fn aig_gguf_global(role: i64) -> i64;
-extern fn aig_gguf_layer(layer: i64, role: i64) -> i64;
 extern fn aig_gguf_linear(h: i64, bh: i64, x: const f32[:], dst: f32[:]) -> i64;
 extern fn aig_gguf_linear_batch(h: i64, bh: i64, x: const f32[:], batch: i64, x_stride: i64, dst: f32[:], dst_stride: i64) -> i64;
 extern fn aig_gguf_copy(h: i64, dst: f32[:]) -> i64;

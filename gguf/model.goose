@@ -11,11 +11,10 @@ namespace gguf;
 import std;
 import math;
 import capi;
+import meta;
+import spec;
 
-let MAX_LAYERS = 64;
-let MAX_HEAD_DIM = 128;   // half of the widest head this engine handles
-
-// One block's tensors, by role, as capi's lookup returns them.
+// One block's tensors, by role, as name lookup returns them.
 struct LayerTensors {
     attn_norm: i64,
     wq:        i64, bq: i64,
@@ -27,7 +26,7 @@ struct LayerTensors {
 }
 
 struct QwenModel {
-    cfg:      Config,
+    cfg:      Spec,
     layers:   LayerTensors[MAX_LAYERS],
     tok_emb:  i64,
     out_norm: i64,
@@ -54,18 +53,7 @@ fn load(path: const u8[:], ctx: i64) -> QwenModel {
         fail(msg[..]);
     }
 
-    var cfg = Config {
-        n_vocab: 0, n_embd: 0, n_head: 0, n_head_kv: 0, n_layer: 0, n_ff: 0,
-        n_ctx:   0, head_dim: 0, kv_dim: 0, eps: 0.0, rope_base: 0.0,
-        eos:     -1, bos: -1, add_bos: 0,
-    };
-    if aig_gguf_config(cfg) != 0 { fail("no configuration in the file"); }
-    if cfg.n_layer < 1 || cfg.n_layer > MAX_LAYERS {
-        fail("the model has more layers than this engine holds");
-    }
-    if cfg.head_dim < 2 || cfg.head_dim / 2 > MAX_HEAD_DIM {
-        fail("the model's head size is out of range");
-    }
+    let cfg = read_spec();
 
     var m = QwenModel {
         cfg:      cfg,
@@ -79,27 +67,30 @@ fn load(path: const u8[:], ctx: i64) -> QwenModel {
     m.ctx = ctx;
     if m.ctx <= 0 || m.ctx > cfg.n_ctx { m.ctx = cfg.n_ctx; }
 
-    m.tok_emb = aig_gguf_global(0);
-    m.out_norm = aig_gguf_global(1);
-    m.out_w = aig_gguf_global(2);
+    // The container exposes names; the architecture owns the mapping. A tied
+    // output head reuses the token embedding, as Qwen2's does.
+    m.tok_emb = tensor_find("token_embd.weight");
+    m.out_norm = tensor_find("output_norm.weight");
+    m.out_w = tensor_find("output.weight");
+    if m.out_w < 0 { m.out_w = m.tok_emb; }
     if m.tok_emb < 0 || m.out_norm < 0 || m.out_w < 0 {
         fail("the embedding or the output head is missing");
     }
 
     for l in cfg.n_layer {
         var lt = zero_layer();
-        lt.attn_norm = aig_gguf_layer(l, 0);
-        lt.wq = aig_gguf_layer(l, 1);
-        lt.bq = aig_gguf_layer(l, 2);
-        lt.wk = aig_gguf_layer(l, 3);
-        lt.bk = aig_gguf_layer(l, 4);
-        lt.wv = aig_gguf_layer(l, 5);
-        lt.bv = aig_gguf_layer(l, 6);
-        lt.wo = aig_gguf_layer(l, 7);
-        lt.ff_norm = aig_gguf_layer(l, 8);
-        lt.w1 = aig_gguf_layer(l, 9);
-        lt.w3 = aig_gguf_layer(l, 10);
-        lt.w2 = aig_gguf_layer(l, 11);
+        lt.attn_norm = tensor_find(str("blk.", l, ".attn_norm.weight")[..]);
+        lt.wq = tensor_find(str("blk.", l, ".attn_q.weight")[..]);
+        lt.bq = tensor_find(str("blk.", l, ".attn_q.bias")[..]);
+        lt.wk = tensor_find(str("blk.", l, ".attn_k.weight")[..]);
+        lt.bk = tensor_find(str("blk.", l, ".attn_k.bias")[..]);
+        lt.wv = tensor_find(str("blk.", l, ".attn_v.weight")[..]);
+        lt.bv = tensor_find(str("blk.", l, ".attn_v.bias")[..]);
+        lt.wo = tensor_find(str("blk.", l, ".attn_output.weight")[..]);
+        lt.ff_norm = tensor_find(str("blk.", l, ".ffn_norm.weight")[..]);
+        lt.w1 = tensor_find(str("blk.", l, ".ffn_gate.weight")[..]);
+        lt.w3 = tensor_find(str("blk.", l, ".ffn_up.weight")[..]);
+        lt.w2 = tensor_find(str("blk.", l, ".ffn_down.weight")[..]);
         if lt.attn_norm < 0 || lt.wq < 0 || lt.wk < 0 || lt.wv < 0 ||
                 lt.wo < 0 || lt.ff_norm < 0 || lt.w1 < 0 || lt.w3 < 0 ||
                 lt.w2 < 0 {

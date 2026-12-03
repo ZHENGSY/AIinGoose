@@ -9,7 +9,7 @@
  *   - tokenise and detokenise with the model's own BPE vocabulary.
  *
  * Nothing here knows the transformer's shape beyond the size of a matvec: the
- * Goose side names a tensor by role, and asks for a row of logits at a time.
+ * Goose side names a tensor, and asks for a row of logits at a time.
  * Errors return -1 and leave a message in `g_err`.
  */
 
@@ -96,15 +96,6 @@ typedef struct { float   *data; int64_t len; } sl_f32;
 typedef struct { int64_t *data; int64_t len; } sl_i64;
 typedef struct { uint8_t *data; int64_t len; } sl_u8;
 
-/* ---- model configuration, matching gguf::Config field for field ---------- */
-
-typedef struct {
-    int64_t n_vocab, n_embd, n_head, n_head_kv, n_layer, n_ff, n_ctx;
-    int64_t head_dim, kv_dim;
-    float   eps, rope_base;
-    int64_t eos, bos, add_bos;
-} Cfg;
-
 /* ---- GGUF tensor types we understand ------------------------------------ */
 
 #define GGUF_F32  0
@@ -167,7 +158,6 @@ static float   *g_qdx;
 static int32_t *g_qsum;
 static int64_t  g_qcap;
 
-static Cfg      g_cfg;
 static int      g_open;
 
 static char    *g_vocab;          /* token byte strings, packed */
@@ -1059,53 +1049,9 @@ static int type_supported(uint32_t t) {
         t == GGUF_Q4_K || t == GGUF_Q5_K || t == GGUF_Q6_K;
 }
 
-/* ---- tensor lookup by role ---------------------------------------------- */
-
-static int64_t find_tensor(const char *name) {
-    for (int64_t i = 0; i < g_nt; i++) {
-        if (strcmp(g_ts[i].name, name) == 0) { return i; }
-    }
-    return -1;
-}
-
-int64_t aig_gguf_global(int64_t role) {
-    if (!g_open) { return -1; }
-    if (role == 0) { return find_tensor("token_embd.weight"); }
-    if (role == 1) { return find_tensor("output_norm.weight"); }
-    if (role == 2) {
-        int64_t v = find_tensor("output.weight");
-        if (v < 0) { v = find_tensor("token_embd.weight"); }
-        return v;
-    }
-    if (role == 3) { return find_tensor("output.bias"); }
-    return -1;
-}
-
-int64_t aig_gguf_layer(int64_t layer, int64_t role) {
-    if (!g_open) { return -1; }
-    static const char *suffix[12] = {
-        "attn_norm.weight", "attn_q.weight", "attn_q.bias",
-        "attn_k.weight", "attn_k.bias", "attn_v.weight", "attn_v.bias",
-        "attn_output.weight", "ffn_norm.weight", "ffn_gate.weight",
-        "ffn_up.weight", "ffn_down.weight",
-    };
-    if (role < 0 || role > 11) { return -1; }
-    char name[96];
-    snprintf(name, sizeof(name), "blk.%lld.%s", (long long)layer, suffix[role]);
-    return find_tensor(name);
-}
-
-int64_t aig_gguf_config(void *out) {
-    if (!g_open) { return -1; }
-    memcpy(out, &g_cfg, sizeof(g_cfg));
-    return 0;
-}
-
-int64_t aig_gguf_vocab_size(void) { return g_open ? g_cfg.n_vocab : -1; }
-
 /* ---- generic metadata and tensor tables --------------------------------- *
- * Goose reads the spec and binds tensors through these; C no longer needs to
- * know a family's key or role names. */
+ * Goose reads the spec and binds tensors through these; C does not know a
+ * family's key or role names. */
 
 int64_t aig_gguf_meta_count(void) { return g_open ? g_n_meta : 0; }
 
@@ -2218,7 +2164,6 @@ static void free_state(void) {
     g_merges_used = g_merges_cap = 0;
     g_n_tok = 0; g_n_mg = 0; g_vhash_n = 0; g_mhash_n = 0;
     g_n_special = 0; g_open = 0;
-    memset(&g_cfg, 0, sizeof(g_cfg));
     for (int i = 0; i < 256; i++) { g_byte_tok[i] = -1; }
 }
 
@@ -2316,10 +2261,7 @@ int64_t aig_gguf_open(sl_u8 path) {
         free_state(); return err("gguf: implausible tensor count");
     }
 
-    memset(&g_cfg, 0, sizeof(g_cfg));
-    g_cfg.eos = -1; g_cfg.bos = -1;
     uint32_t alignment = 32;
-    int arch_ok = 0;
 
     for (uint64_t i = 0; i < n_kv; i++) {
         const char *k; uint64_t klen;
@@ -2352,34 +2294,9 @@ int64_t aig_gguf_open(sl_u8 path) {
             }
         } else {
             if (!meta_scalar(&r, m)) { goto bad; }
-            if (key_is(k, klen, "general.architecture")) {
-                if (m->type != 8) { goto bad; }
-                if (m->slen == 5 && memcmp(m->s, "qwen2", 5) == 0) { arch_ok = 1; }
-                else { free_state(); return err("gguf: only the qwen2 architecture is supported"); }
-            } else if (key_is(k, klen, "qwen2.block_count")) {
-                if (m->type != 4) { goto bad; } g_cfg.n_layer = (int64_t)m->u;
-            } else if (key_is(k, klen, "qwen2.context_length")) {
-                if (m->type != 4) { goto bad; } g_cfg.n_ctx = (int64_t)m->u;
-            } else if (key_is(k, klen, "qwen2.embedding_length")) {
-                if (m->type != 4) { goto bad; } g_cfg.n_embd = (int64_t)m->u;
-            } else if (key_is(k, klen, "qwen2.feed_forward_length")) {
-                if (m->type != 4) { goto bad; } g_cfg.n_ff = (int64_t)m->u;
-            } else if (key_is(k, klen, "qwen2.attention.head_count")) {
-                if (m->type != 4) { goto bad; } g_cfg.n_head = (int64_t)m->u;
-            } else if (key_is(k, klen, "qwen2.attention.head_count_kv")) {
-                if (m->type != 4) { goto bad; } g_cfg.n_head_kv = (int64_t)m->u;
-            } else if (key_is(k, klen, "qwen2.rope.freq_base")) {
-                if (m->type != 6) { goto bad; } g_cfg.rope_base = (float)m->f;
-            } else if (key_is(k, klen, "qwen2.attention.layer_norm_rms_epsilon")) {
-                if (m->type != 6) { goto bad; } g_cfg.eps = (float)m->f;
-            } else if (key_is(k, klen, "general.alignment")) {
-                if (m->type != 4) { goto bad; } alignment = (uint32_t)m->u;
-            } else if (key_is(k, klen, "tokenizer.ggml.eos_token_id")) {
-                if (m->type != 4) { goto bad; } g_cfg.eos = (int64_t)m->u;
-            } else if (key_is(k, klen, "tokenizer.ggml.bos_token_id")) {
-                if (m->type != 4) { goto bad; } g_cfg.bos = (int64_t)m->u;
-            } else if (key_is(k, klen, "tokenizer.ggml.add_bos_token")) {
-                if (m->type != 7) { goto bad; } g_cfg.add_bos = (int64_t)m->u;
+            if (key_is(k, klen, "general.alignment")) {
+                if (m->type != 4) { goto bad; }
+                alignment = (uint32_t)m->u;
             }
         }
         continue;
@@ -2389,19 +2306,6 @@ bad:
         free_state();
         return -1;
     }
-
-    if (!arch_ok) { free_state(); return err("gguf: the file names no architecture"); }
-    if (g_cfg.n_layer < 1 || g_cfg.n_layer > 64 || g_cfg.n_head < 1 ||
-            g_cfg.n_head_kv < 1 || g_cfg.n_embd < 1 || g_cfg.n_ff < 1 ||
-            g_cfg.n_ctx < 1 || g_cfg.n_embd % g_cfg.n_head != 0 ||
-            g_cfg.n_head % g_cfg.n_head_kv != 0) {
-        free_state(); return err("gguf: inconsistent model dimensions");
-    }
-    g_cfg.head_dim = g_cfg.n_embd / g_cfg.n_head;
-    g_cfg.kv_dim = g_cfg.n_head_kv * g_cfg.head_dim;
-    g_cfg.n_vocab = g_n_tok;
-    if (g_cfg.eps <= 0.0f) { g_cfg.eps = 0.00001f; }
-    if (g_cfg.rope_base <= 0.0f) { g_cfg.rope_base = 10000.0f; }
 
     /* tensor infos */
     g_nt = (int64_t)n_tensors;
@@ -2424,9 +2328,8 @@ bad:
         if (!rd_u32(&r, &t->type) || !rd_u64(&r, &t->off)) {
             free_state(); return err("gguf: bad tensor info");
         }
-        if (!type_supported(t->type)) {
-            free_state(); return err("gguf: unsupported tensor type");
-        }
+        /* A probe can open a file whose quant type this build cannot run; the
+         * type is recorded, and the binding fails later if it is used. */
     }
 
     g_data_off = (r.pos + alignment - 1) / alignment * alignment;
@@ -2443,13 +2346,20 @@ bad:
             }
             ne *= (int64_t)t->dims[d];
         }
+        t->ne = ne;
+        if (!type_supported(t->type)) {
+            /* Metadata and the tensor's shape are still valid; only its bytes
+             * are unusable. */
+            t->byte_size = -1;
+            t->data = NULL;
+            continue;
+        }
         int64_t block = type_block(t->type);
         if (ne % block != 0) { free_state(); return err("gguf: ragged quantised tensor"); }
         int64_t cols = t->nd >= 1 ? (int64_t)t->dims[0] : 1;
         int64_t rows = ne / (cols > 0 ? cols : 1);
         int64_t rb = row_bytes(t->type, cols);
         if (rb < 0) { free_state(); return err("gguf: unsupported tensor width"); }
-        t->ne = ne;
         t->byte_size = rb * rows;
         t->data = g_file + g_data_off + t->off;
         if (g_data_off + t->off + (uint64_t)t->byte_size > g_fsize) {

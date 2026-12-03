@@ -12,8 +12,9 @@
 //   for i in ids.len { gguf::forward_into(m, ids[i], logits[..]); }
 //
 // Files:
-//   capi.goose       the C seam: Config, extern fns, roles
+//   capi.goose       the C seam: extern fns
 //   meta.goose       generic metadata and tensor tables
+//   spec.goose       Arch/Spec: the architecture read from metadata
 //   model.goose      QwenModel, loading, reset
 //   forward.goose    one token through a Qwen2 checkpoint
 //   tokenizer.goose  the checkpoint's byte-level BPE vocabulary
@@ -27,6 +28,7 @@ import std;
 import tensor from "../tensor";
 import capi;
 import meta;
+import spec;
 import model;
 import forward;
 import tokenizer;
