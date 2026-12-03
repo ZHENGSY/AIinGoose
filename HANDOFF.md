@@ -231,9 +231,10 @@ goose run tests/linear_cmp.goose -- MODEL.gguf   # 控制变量对比
 
 ## 当前状态
 
-- 分支：`main`，ahead of `origin/main` by **5 commits**（P4 代码 + P4 文档 + P5 代码 + P5 文档 + 扩展范围分析），尚未 push。
+- 分支：`main`，ahead of `origin/main` by **8 commits**（P4 代码/文档、P5 代码/文档、卷恢复复测、覆盖分析、纯 Goose 依据、架构计划与估算），尚未 push。
 - 工作区干净。
 - 新增 [docs/gguf-coverage.md](docs/gguf-coverage.md)：新架构/新量化的分级估算，以及 C seam 的逐段清单。
+- 新增 [docs/architecture-plan.md](docs/architecture-plan.md)：骨架/架构分离方案，以及 Qwen3/Gemma/DeepSeek/GLM/MiniMax/BitNet/Metal 的步骤与工作量。
 - 模型：`/Volumes/aiModel/LLModels/aigoose-models/qwen2.5-0.5b-instruct-q4_k_m.gguf` (469MB, Q4_K_M)。
   卷在 P5 期间掉线过，现已恢复；`~/.cache/aigoose-models/` 里的 fallback 已换回同一份
   文件（sha256 `74a4da8c…`，469MB），不再是 Q5_K_M 的替身。
@@ -244,7 +245,7 @@ goose run tests/linear_cmp.goose -- MODEL.gguf   # 控制变量对比
 
 ## 后续任务（按影响/成本比排序）
 
-### P6 Metal — **推荐下一步**
+### P6 Metal — 吞吐优先时的下一步
 格式覆盖（P5）已完成。下一步是 GPU 上做 matvec 和 attention。llama.cpp Metal
 模式 decode 到 ~180 tok/s。
 - 需要在 `gguf.c` 旁边新增 `gguf-metal.mm`（或拆成 Metal shader 文件）
@@ -252,19 +253,42 @@ goose run tests/linear_cmp.goose -- MODEL.gguf   # 控制变量对比
 - f16 KV cache 已经是 Metal 友好的布局（head-major, half）
 - 影响：decode 3× 提速，prefill 也大幅提升
 
+如果优先目标是模型广度而不是吞吐，按 [docs/architecture-plan.md](docs/architecture-plan.md)
+的顺序先做阶段 0（骨架分离）；Metal 与架构扩展互不依赖，可以并行。
+
 ### P7 serving
 流式输出、HTTP API、continuous batching。在 Metal 之后更合理。
 
 ### 扩展范围与 C seam
 新增的 [docs/gguf-coverage.md](docs/gguf-coverage.md) 记录了支持新 GGUF 的分级估算
 和 C seam 的逐段清单。要点：
-- “任意最新 GGUF” 是数周到数月；M1（Llama 3.x / Qwen3 dense / Gemma 3）约 1–2 周，
+- “任意最新 GGUF” 是数周到数月；M1（Llama 3.x / Qwen3 dense / Gemma 3）的
+  patch-in-place spike 约 1–2 周，可复用版（阶段 0–1）约 10–14 EW；
   MoE / MLA / 多模态是另外的项目。
 - 产品里只有 **1 个 C 文件**（2364 行）：约 950 行是热循环，约 1400 行是解析、分词、
   dequant 等一次性代码，理论上可以搬回 Goose。热循环不建议动：标量 C 31.5 →
   NEON 64.8 → f16 KV 75.6 tok/s。
 - tokenizer 和 chat template 不是“基本一样”的小改动：分词器写死 Qwen2 正则，
   template 写死在 CLI；这是 M1 里最容易低估的部分。
+
+### 架构支持计划（docs/architecture-plan.md）
+[docs/architecture-plan.md](docs/architecture-plan.md) 给出骨架/架构分离方案和分级估算：
+- **骨架与架构分离**：C 只保留容器（GGUF/mmap/元数据/张量表）和热内核；Goose 负责
+  `Spec`、张量绑定、tokenizer、forward。Goose 没有函数指针/dyn，注册表用 `enum Arch` +
+  `match`，在 load/forward 顶层分派，不做通用 graph IR。
+- **分阶段**（1 人，EW）：
+  - A 小模型常用（skeleton + Llama 3.x + Qwen3 dense + Gemma 3 + BitNet + 分词器）：
+    15–20 EW，约 4–5 个月。
+  - B + MoE（Qwen3-MoE / GLM / DeepSeek MoE）：20–27 EW。
+  - C + Metal 核心（量化 GEMV / attention / prefill）：28–39 EW。
+  - D + 异形注意力（DeepSeek MLA / MiniMax lightning / Qwen3-Next / DSA）与最新
+    Gemma 4/GLM/MiniMax 差异：38–52 EW，约 9–12 个月。
+- **BitNet**：Llama-like forward 复用；先做 GGUF TQ1_0/TQ2_0，若目标文件是 bitnet.cpp
+  的 I2_S/TL1/TL2 再加，2–3 EW。
+- **Gemma 4 / GLM / MiniMax 最新**：2026 规格离线无法核实，各自先做 2–3 天 spec spike
+  （读 GGUF metadata + tensor 名 + 对 llama.cpp 转换结果），再决定落在阶段 1 还是 3。
+- **范围限制**：235B/671B/456B 这类模型“支持”不等于能在笔记本跑；全尺寸需要
+  expert streaming/offload，是另一个项目。
 
 ### 其他
 - attention 仍按 head 逐个调用 C：下一步可以把所有 head 的 QK/AV 合批，减少 14×24 次调用

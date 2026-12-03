@@ -94,11 +94,18 @@ it carries lookup grids rather than a per-block scale only.
 
 ## 5. Staged plan
 
-**M1 — mainstream text models (1–2 weeks).** Llama 3.x, Qwen3 dense, Gemma 3.
+**M1 — mainstream text models (1–2 weeks as a spike; 10–14 EW production).**
+Llama 3.x, Qwen3 dense, Gemma 3.
 Add: optional bias handling (already tolerated), per-head QK-norm, RoPE
 scaling metadata, sliding-window mask, GeGLU, SentencePiece, a Jinja subset,
 and `tokenizer.ggml.pre`. *Accept:* a small model per family matches
 llama.cpp's greedy output and logits cosine ≥ 0.999.
+The 1–2 week figure is the patch-in-place spike: one small checkpoint per
+family, the deltas wired into the existing Qwen2 paths, the chat template left
+hard-coded. It is the right first move to find out which deltas are real. The
+reusable version — skeleton split, tokenizer variants, template handling and
+per-family validation — is stages 0–1 of
+[architecture-plan.md](architecture-plan.md), 10–14 EW.
 
 **M2 — MoE and modern quants (2–4 weeks).** Expert tensors and top-k routing,
 shared experts, IQ4/IQ2/IQ3 and MXFP4, full sliding-window patterns.
@@ -246,8 +253,9 @@ C file, it makes it optional.
 
 ## 7. Recommendation
 
-- **For model breadth:** do M1 first. It is weeks, not months, and covers the
-  files most people actually run. Do not start with MoE or multimodal.
+- **For model breadth:** do the M1 spike first. It is weeks, not months, and
+  tells you which family deltas are real before the skeleton refactor buys the
+  reusable version. Do not start with MoE or multimodal.
 - **For Goose purity:** do B, but measure load time and decode before and
   after. Leave the hot loops where they are; the expected 2–3× cost is not
   worth the purity.
@@ -256,3 +264,7 @@ C file, it makes it optional.
 
 The three tracks are independent. M1 changes `model.goose` / `forward.goose`
 and the tokenizer; B changes where code lives; P6 changes the kernels' target.
+
+For the implementation plan that follows from this note — skeleton split,
+family matrix, BitNet, Metal and the effort estimates — see
+[architecture-plan.md](architecture-plan.md).
