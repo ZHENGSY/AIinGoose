@@ -60,6 +60,7 @@ reports about 180 tok/s generation for the same file.
 | P3 mmap | **done** | 热 load 17 ms，冷 303 ms；`open + fstat + mmap(PROT_READ,MAP_PRIVATE)` 替换 `fopen + malloc + fread` |
 | P4 KV f16 | **done** | cache moved into C as f16, per-model handle; decode 64.4→75.6 tok/s @128, 34.6→59.3 @512, 25.7→44.5 @1024; prefill 1.9→1.7 s / 9.2→7.1 s / 25.7→16.6 s; vs llama.cpp cosine 0.99924 (f32 path was 0.99915), same top-1, top-10 10/10 |
 | P5 coverage | **done** | added Q4_0 / Q4_1 / Q5_1 / Q2_K / Q3_K / Q5_K dequantisation and row dots (NEON for Q4_0/Q4_1/Q5_1/Q5_K, scalar for Q2_K/Q3_K); each format vs llama.cpp: high-confidence prompt cosine ≥ 0.999, top-1 identical; full `tests/run.sh` green |
+| A0 skeleton | **in progress** | generic metadata / tensor API in C, Qwen2 spec in Goose, name-based binding |
 | P6 Metal | planned | GPU matvec / attention |
 | P7 serving | planned | streaming, HTTP, continuous batching |
 
@@ -334,6 +335,17 @@ families can be validated on the same kernels. See
 [gguf-coverage.md](gguf-coverage.md) for the scope of that work, the remaining
 quant types, and a measured inventory of what the C seam is used for.
 
+### A0 — architecture separation (stage 0, in progress)
+
+Move the architecture out of C: expose the metadata table and the tensor table
+generically, then let Goose own the `Arch`/`Spec` and bind tensors by name.
+Qwen2 is migrated first and must stay bit-identical. This is the enabling step
+for every family in [architecture-plan.md](architecture-plan.md); it changes no
+arithmetic and no throughput.
+
+*Accept:* the same logits and greedy tokens; `tests/run.sh` green; a Llama-like
+family can be added by touching Goose files only.
+
 ### P6 — GPU
 
 A Metal backend for the three hot kernels (matvec/GEMV, attention, RMSNorm) via
@@ -358,3 +370,9 @@ P0 → P1 → P2 → P3 → P4 → P5 → P6 → P7. P0 and P1 attack the bindin
 makes long context practical; P5 broadens the model set; P6 is the platform
 play; P7 is product work. Correctness gates every phase: the logits comparison
 against llama.cpp stays the acceptance test.
+
+There are now two tracks. **Breadth:** A0 → A1 (dense families) → A2 (MoE) →
+A3 (exotic attention), as estimated in
+[architecture-plan.md](architecture-plan.md). **Throughput:** P6. A0 is the
+prerequisite for A1–A3 and is worth doing first if the goal is new models; P6
+is independent and can run in parallel if the goal is tok/s.
